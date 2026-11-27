@@ -1,4 +1,3 @@
-
 const express = require("express");
 const crypto = require("crypto");
 const axios = require("axios");
@@ -22,9 +21,9 @@ const META_APP_ID = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET;
 
 // ID da configuração de Login Unificado do Instagram.
-// É diferente do ID do aplicativo.
 const META_INSTAGRAM_CONFIG_ID =
-  process.env.META_INSTAGRAM_CONFIG_ID;
+  process.env.META_INSTAGRAM_CONFIG_ID ||
+  process.env.META_LOGIN_CONFIG_ID;
 
 const FRONTEND_URL = (
   process.env.FRONTEND_URL || "http://localhost:5173"
@@ -331,7 +330,7 @@ router.get(
         return res.status(500).json({
           sucesso: false,
           mensagem:
-            "Configure META_APP_ID, META_APP_SECRET e META_INSTAGRAM_CONFIG_ID no Render.",
+            "Configure META_APP_ID, META_APP_SECRET e META_INSTAGRAM_CONFIG_ID (ou META_LOGIN_CONFIG_ID) no Render.",
         });
       }
 
@@ -342,8 +341,11 @@ router.get(
         req.usuario
       );
 
+      // IMPORTANTE:
+      // A autorização utiliza www.facebook.com,
+      // não graph.facebook.com.
       const url = new URL(
-        `${GRAPH_URL}/dialog/oauth`
+        `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
       );
 
       url.searchParams.set("client_id", META_APP_ID);
@@ -407,11 +409,15 @@ async function trocarCodigoInstagram(code, redirectUri) {
 // ======================================================
 
 async function buscarContasInstagram(accessToken) {
+  // Localiza as contas profissionais do Instagram
+  // vinculadas às Páginas autorizadas.
+
   const response = await axios.get(
-    `${GRAPH_URL}/me/assigned_instagram_accounts`,
+    `${GRAPH_URL}/me/accounts`,
     {
       params: {
-        fields: "id,username",
+        fields:
+          "id,name,access_token,instagram_business_account{id,username}",
         limit: 100,
         access_token: accessToken,
       },
@@ -419,7 +425,22 @@ async function buscarContasInstagram(accessToken) {
     }
   );
 
-  return response.data?.data || [];
+  const paginas = response.data?.data || [];
+
+  return paginas
+    .filter(
+      (pagina) =>
+        pagina.instagram_business_account?.id &&
+        pagina.access_token
+    )
+    .map((pagina) => ({
+      id: pagina.instagram_business_account.id,
+      username:
+        pagina.instagram_business_account.username || null,
+      pageId: pagina.id,
+      pageName: pagina.name || null,
+      pageAccessToken: pagina.access_token,
+    }));
 }
 
 // ======================================================
@@ -482,7 +503,8 @@ router.get(
           nome: conta.username
             ? `@${conta.username}`
             : "Instagram profissional",
-          accessToken,
+          accessToken: conta.pageAccessToken,
+          pageId: conta.pageId,
           instagramId: conta.id,
           usuarioId: dados.usuarioId,
           empresaId: dados.empresaId,
@@ -538,7 +560,7 @@ router.get(
       );
 
       const url = new URL(
-        `${GRAPH_URL}/dialog/oauth`
+        `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
       );
 
       url.searchParams.set("client_id", META_APP_ID);
@@ -645,7 +667,8 @@ async function inscreverPaginaWebhook(pageId, pageToken) {
       null,
       {
         params: {
-          subscribed_fields: "messages,messaging_postbacks",
+          subscribed_fields:
+            "messages,messaging_postbacks",
           access_token: pageToken,
         },
         timeout: 20000,
