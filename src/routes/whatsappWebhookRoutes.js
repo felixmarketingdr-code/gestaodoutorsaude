@@ -1,392 +1,455 @@
 
+require("dotenv").config();
+
 const express = require("express");
-const crypto = require("crypto");
-
-const { db, Timestamp } = require("../config/firebaseAdmin");
-
-const router = express.Router();
+const cors = require("cors");
+const helmet = require("helmet");
+const { rateLimit } = require("express-rate-limit");
 
 // ========================================
-// DEPARTAMENTOS PERMITIDOS
+// ROTAS DO SISTEMA
 // ========================================
 
-const DEPARTAMENTOS_VALIDOS = [
-  "vendas",
-  "exames",
-  "agendamentos",
-  "atendimento",
+const checkoutRoutes = require("./src/routes/checkoutRoutes");
+const webhookRoutes = require("./src/routes/webhookRoutes");
+const usuariosRoutes = require("./src/routes/usuariosRoutes");
+const perfisRoutes = require("./src/routes/perfisRoutes");
+
+// ========================================
+// WHATSAPP
+// ========================================
+
+const whatsappWebhookRoutes = require(
+  "./src/routes/whatsappWebhookRoutes"
+);
+
+const whatsappSessaoRoutes = require(
+  "./src/routes/whatsappSessaoRoutes"
+);
+
+const whatsappRoutes = require(
+  "./src/routes/whatsappRoutes"
+);
+
+const whatsappTesteRoutes = require(
+  "./src/routes/whatsappTesteRoutes"
+);
+
+// ========================================
+// META - INSTAGRAM E FACEBOOK
+// ========================================
+
+const metaAuthRoutes = require(
+  "./src/routes/metaAuthRoutes"
+);
+
+const metaWebhookRoutes = require(
+  "./src/routes/metaWebhookRoutes"
+);
+
+// ========================================
+// APLICAÇÃO
+// ========================================
+
+const app = express();
+
+const PORT = Number(process.env.PORT || 3001);
+
+// ========================================
+// ORIGENS AUTORIZADAS
+// ========================================
+
+function separarOrigens(valor) {
+  return (valor || "")
+    .split(/[,\s]+/)
+    .map((url) => url.trim())
+    .filter(Boolean);
+}
+
+function normalizarOrigem(valor) {
+  try {
+    return new URL(valor).origin;
+  } catch {
+    console.warn(
+      "[CORS] Origem inválida ignorada:",
+      valor
+    );
+
+    return null;
+  }
+}
+
+const origensConfiguradas = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  ...separarOrigens(process.env.FRONTEND_URL),
+  ...separarOrigens(process.env.FRONTEND_URLS),
 ];
 
-function normalizarDepartamento(valor) {
-  const departamento = String(valor || "").toLowerCase();
+const origensPermitidas = [
+  ...new Set(
+    origensConfiguradas
+      .map(normalizarOrigem)
+      .filter(Boolean)
+  ),
+];
 
-  if (DEPARTAMENTOS_VALIDOS.includes(departamento)) {
-    return departamento;
-  }
-
-  return "atendimento";
-}
-
-// ========================================
-// VALIDAR ASSINATURA DA META
-// ========================================
-
-function validarAssinaturaMeta(req) {
-  const appSecret = process.env.META_APP_SECRET;
-  const signature = req.get("x-hub-signature-256");
-
-  if (!appSecret || !signature || !req.rawBody) {
-    return false;
-  }
-
-  const assinaturaEsperada =
-    "sha256=" +
-    crypto
-      .createHmac("sha256", appSecret)
-      .update(req.rawBody)
-      .digest("hex");
-
-  const assinaturaRecebidaBuffer = Buffer.from(signature);
-  const assinaturaEsperadaBuffer = Buffer.from(assinaturaEsperada);
-
-  if (
-    assinaturaRecebidaBuffer.length !==
-    assinaturaEsperadaBuffer.length
-  ) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(
-    assinaturaRecebidaBuffer,
-    assinaturaEsperadaBuffer
-  );
-}
+console.log(
+  "[CORS] Origens autorizadas:",
+  origensPermitidas
+);
 
 // ========================================
-// EXTRAIR CONTEÚDO DA MENSAGEM
+// CORS
 // ========================================
 
-function extrairTexto(message) {
-  const tipo = message.type || "unknown";
-
-  switch (tipo) {
-    case "text":
-      return message.text?.body || "";
-
-    case "button":
-      return message.button?.text || "Resposta de botão";
-
-    case "interactive":
-      return (
-        message.interactive?.button_reply?.title ||
-        message.interactive?.list_reply?.title ||
-        "Mensagem interativa"
-      );
-
-    case "image":
-      return message.image?.caption || "[Imagem recebida]";
-
-    case "document":
-      return message.document?.caption || "[Documento recebido]";
-
-    case "audio":
-      return "[Áudio recebido]";
-
-    case "video":
-      return message.video?.caption || "[Vídeo recebido]";
-
-    case "sticker":
-      return "[Figurinha recebida]";
-
-    case "location":
-      return "[Localização recebida]";
-
-    case "contacts":
-      return "[Contato recebido]";
-
-    case "reaction":
-      return message.reaction?.emoji || "[Reação recebida]";
-
-    default:
-      return `[${tipo}]`;
-  }
-}
-
-// ========================================
-// VALIDAR TOKEN DO WEBHOOK - GET
-// ========================================
-
-router.get("/", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
-
-  const verifyToken = process.env.META_VERIFY_TOKEN;
-
-  if (!verifyToken || !token) {
-    console.warn("Token de verificação do webhook ausente.");
-
-    return res.status(403).send("Verification failed");
-  }
-
-  const tokenRecebido = Buffer.from(String(token));
-  const tokenConfigurado = Buffer.from(String(verifyToken));
-
-  const tokenValido =
-    tokenConfigurado.length > 0 &&
-    tokenRecebido.length === tokenConfigurado.length &&
-    crypto.timingSafeEqual(
-      tokenRecebido,
-      tokenConfigurado
-    );
-
-  if (mode === "subscribe" && tokenValido) {
-    console.log("WhatsApp webhook verificado pela Meta.");
-
-    return res.status(200).send(String(challenge || ""));
-  }
-
-  console.warn("Falha na verificação do webhook WhatsApp.");
-
-  return res.status(403).send("Verification failed");
-});
-
-// ========================================
-// RECEBER MENSAGENS - POST
-// ========================================
-
-router.post("/", async (req, res) => {
-  // --------------------------------------
-  // VALIDAR ASSINATURA
-  // --------------------------------------
-
-  if (!validarAssinaturaMeta(req)) {
-    console.warn("Assinatura inválida no webhook WhatsApp.");
-
-    return res.status(401).send("Invalid signature");
-  }
-
-  const payload = req.body;
-
-  if (
-    !payload ||
-    payload.object !== "whatsapp_business_account" ||
-    !Array.isArray(payload.entry)
-  ) {
-    return res.status(400).send("Invalid payload");
-  }
-
-  try {
-    let mensagensGravadas = 0;
-    let mensagensDuplicadas = 0;
-
-    // --------------------------------------
-    // PERCORRER EVENTOS DA META
-    // --------------------------------------
-
-    for (const entry of payload.entry) {
-      for (const change of entry.changes || []) {
-        if (change.field !== "messages") {
-          continue;
-        }
-
-        const value = change.value || {};
-
-        const contatos = new Map(
-          (value.contacts || []).map((contact) => [
-            String(contact.wa_id || ""),
-            contact.profile?.name ||
-              contact.wa_id ||
-              "",
-          ])
-        );
-
-        const mensagens = value.messages || [];
-
-        // ----------------------------------
-        // DADOS DO NÚMERO EMPRESARIAL
-        // ----------------------------------
-
-        const phoneNumberId = String(
-          value.metadata?.phone_number_id || ""
-        );
-
-        const displayPhoneNumber = String(
-          value.metadata?.display_phone_number || ""
-        );
-
-        // ----------------------------------
-        // PROCESSAR CADA MENSAGEM
-        // ----------------------------------
-
-        for (const message of mensagens) {
-          const messageId = String(message.id || "");
-          const telefone = String(message.from || "");
-
-          if (!messageId || !telefone) {
-            continue;
-          }
-
-          const conversationId =
-            `whatsapp_${telefone}`.replace(
-              /[^a-zA-Z0-9_-]/g,
-              "_"
-            );
-
-          const messageDocumentId =
-            messageId.replace(
-              /[^a-zA-Z0-9_-]/g,
-              "_"
-            );
-
-          const conversationRef = db
-            .collection("atendimento_conversas")
-            .doc(conversationId);
-
-          const messageRef = conversationRef
-            .collection("mensagens")
-            .doc(messageDocumentId);
-
-          // --------------------------------
-          // DADOS DO CONTATO E DA MENSAGEM
-          // --------------------------------
-
-          const contatoNome =
-            contatos.get(telefone) || telefone;
-
-          const tipo = message.type || "unknown";
-          const texto = extrairTexto(message);
-
-          const timestampSegundos = Number(message.timestamp);
-
-          const criadoEm = Number.isFinite(timestampSegundos) &&
-            timestampSegundos > 0
-            ? Timestamp.fromMillis(timestampSegundos * 1000)
-            : Timestamp.now();
-
-          // --------------------------------
-          // GRAVAR SEM DUPLICAR
-          // E PRESERVAR DEPARTAMENTO
-          // --------------------------------
-
-          const mensagemFoiGravada = await db.runTransaction(
-            async (transaction) => {
-              // Todas as leituras acontecem antes das gravações.
-              const messageSnapshot = await transaction.get(messageRef);
-              const conversationSnapshot = await transaction.get(
-                conversationRef
-              );
-
-              if (messageSnapshot.exists) {
-                return false;
-              }
-
-              const conversaExistente = conversationSnapshot.exists
-                ? conversationSnapshot.data()
-                : {};
-
-              // Não sobrescrever o departamento que a equipe
-              // já atribuiu à conversa.
-              const departamento = normalizarDepartamento(
-                conversaExistente.departamento
-              );
-
-              // O ID do número da Meta identifica o número
-              // oficial que recebeu esta mensagem.
-              const numeroConectadoId =
-                phoneNumberId ||
-                conversaExistente.numeroConectadoId ||
-                "";
-
-              const dadosConversa = {
-                canal: "whatsapp",
-                contatoNome,
-                telefone,
-                ultimaMensagem: texto,
-                atualizadoEm: criadoEm,
-                ultimaMensagemId: messageId,
-                status: "aberta",
-                departamento,
-              };
-
-              if (phoneNumberId) {
-                dadosConversa.phoneNumberId = phoneNumberId;
-              }
-
-              if (displayPhoneNumber) {
-                dadosConversa.numeroEmpresa = displayPhoneNumber;
-              }
-
-              if (numeroConectadoId) {
-                dadosConversa.numeroConectadoId = numeroConectadoId;
-              }
-
-              transaction.set(
-                conversationRef,
-                dadosConversa,
-                { merge: true }
-              );
-
-              transaction.set(messageRef, {
-                direcao: "recebida",
-                texto,
-                conteudo: texto,
-                tipo,
-                canal: "whatsapp",
-                telefone,
-                contatoNome,
-                metaMessageId: messageId,
-                phoneNumberId,
-                numeroConectadoId,
-                criadoEm,
-                status: "recebida",
-              });
-
-              return true;
-            }
-          );
-
-          if (!mensagemFoiGravada) {
-            mensagensDuplicadas++;
-            continue;
-          }
-
-          mensagensGravadas++;
-
-          console.log(
-            `WhatsApp: mensagem recebida de ${telefone}. Departamento: ${normalizarDepartamento(
-              (await conversationRef.get()).data()?.departamento
-            )}`
-          );
-        }
-      }
+const corsOptions = {
+  origin: (origin, callback) => {
+    // Webhooks e chamadas servidor-servidor
+    // podem não enviar Origin.
+    if (!origin) {
+      return callback(null, true);
     }
 
-    // --------------------------------------
-    // RESULTADO
-    // --------------------------------------
+    const origemNormalizada =
+      normalizarOrigem(origin);
 
-    console.log("------------------------------------");
-    console.log("WEBHOOK WHATSAPP PROCESSADO");
-    console.log("Mensagens gravadas:", mensagensGravadas);
-    console.log("Mensagens duplicadas:", mensagensDuplicadas);
-    console.log("------------------------------------");
+    if (
+      origemNormalizada &&
+      origensPermitidas.includes(origemNormalizada)
+    ) {
+      return callback(null, true);
+    }
 
-    return res.status(200).send("EVENT RECEIVED");
-  } catch (error) {
     console.error(
-      "Erro ao processar webhook WhatsApp:",
-      error
+      "[CORS] Origem bloqueada:",
+      origin
     );
 
-    return res.status(500).send(
-      "Webhook processing failed"
+    const error = new Error(
+      "Origem não autorizada pelo CORS."
     );
-  }
+
+    error.status = 403;
+
+    return callback(error);
+  },
+
+  methods: [
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "OPTIONS",
+  ],
+
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "Accept",
+    "X-Hub-Signature-256",
+  ],
+
+  optionsSuccessStatus: 204,
+};
+
+// ========================================
+// MIDDLEWARES
+// ========================================
+
+app.use(helmet());
+
+app.use(cors(corsOptions));
+
+app.use(
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 200,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+  })
+);
+
+// ========================================
+// LEITURA DO CORPO DAS REQUISIÇÕES
+// IMPORTANTE PARA ASSINATURA DOS WEBHOOKS
+// ========================================
+
+app.use(
+  express.json({
+    limit: "1mb",
+
+    verify: (req, res, buffer) => {
+      req.rawBody = Buffer.from(buffer);
+    },
+  })
+);
+
+// ========================================
+// ROTAS PRINCIPAIS
+// ========================================
+
+app.use(
+  "/api/checkout",
+  checkoutRoutes
+);
+
+app.use(
+  "/api/webhooks/pagarme",
+  webhookRoutes
+);
+
+app.use(
+  "/api/usuarios",
+  usuariosRoutes
+);
+
+app.use(
+  "/api/perfis",
+  perfisRoutes
+);
+
+// ========================================
+// WEBHOOK OFICIAL WHATSAPP CLOUD API
+// ========================================
+
+app.use(
+  "/api/webhooks/whatsapp",
+  whatsappWebhookRoutes
+);
+
+// ========================================
+// WHATSAPP POR QR CODE
+// REGISTRAR ANTES DAS ROTAS GENÉRICAS
+// ========================================
+
+app.use(
+  "/api/whatsapp",
+  whatsappSessaoRoutes
+);
+
+// ========================================
+// WHATSAPP CLOUD API OFICIAL
+// ========================================
+
+app.use(
+  "/api/whatsapp",
+  whatsappRoutes
+);
+
+// ========================================
+// TESTE WHATSAPP EXISTENTE
+// ========================================
+
+app.use(
+  "/api/whatsapp",
+  whatsappTesteRoutes
+);
+
+// ========================================
+// META - WEBHOOK INSTAGRAM E MESSENGER
+// ========================================
+
+app.use(
+  "/api/webhooks/meta",
+  metaWebhookRoutes
+);
+
+// ========================================
+// META - AUTORIZAÇÃO INSTAGRAM E FACEBOOK
+// ========================================
+
+app.use(
+  "/api/meta",
+  metaAuthRoutes
+);
+
+// ========================================
+// HEALTH CHECK
+// ========================================
+
+app.get("/api/health", (req, res) => {
+  return res.status(200).json({
+    sucesso: true,
+
+    mensagem:
+      "Backend Gestão Doutor Saúde funcionando.",
+
+    ambiente:
+      process.env.NODE_ENV || "development",
+
+    configuracao: {
+      whatsappCloudApi:
+        Boolean(process.env.WHATSAPP_ACCESS_TOKEN) &&
+        Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID),
+
+      whatsappQrCode: true,
+
+      instagramOAuth:
+        Boolean(process.env.META_APP_ID) &&
+        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_INSTAGRAM_REDIRECT_URI),
+
+      facebookOAuth:
+        Boolean(process.env.META_APP_ID) &&
+        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_FACEBOOK_REDIRECT_URI),
+
+      metaWebhook:
+        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_VERIFY_TOKEN),
+    },
+
+    data: new Date().toISOString(),
+  });
 });
 
 // ========================================
-// EXPORTAR ROTAS
+// ROTA NÃO ENCONTRADA
 // ========================================
 
-module.exports = router;
+app.use((req, res) => {
+  console.warn(
+    `[404] ${req.method} ${req.originalUrl}`
+  );
+
+  return res.status(404).json({
+    sucesso: false,
+    mensagem: "Rota não encontrada.",
+    caminho: req.originalUrl,
+    metodo: req.method,
+  });
+});
+
+// ========================================
+// TRATAMENTO GLOBAL DE ERROS
+// ========================================
+
+app.use((error, req, res, next) => {
+  console.error("[SERVER ERROR]", {
+    metodo: req.method,
+    caminho: req.originalUrl,
+    mensagem: error.message,
+    stack: error.stack,
+  });
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  const status = error.status || 500;
+
+  return res.status(status).json({
+    sucesso: false,
+
+    mensagem:
+      status < 500
+        ? error.message
+        : "Erro interno do servidor.",
+  });
+});
+
+// ========================================
+// INICIALIZAÇÃO
+// ========================================
+
+app.listen(PORT, () => {
+  console.log("====================================");
+  console.log("GESTÃO DOUTOR SAÚDE");
+  console.log("====================================");
+
+  console.log(
+    `Servidor iniciado na porta ${PORT}`
+  );
+
+  console.log(
+    `Ambiente: ${process.env.NODE_ENV || "development"}`
+  );
+
+  console.log("------------------------------------");
+  console.log("ROTAS REGISTRADAS");
+
+  console.log("Health: GET /api/health");
+
+  console.log("Checkout: /api/checkout");
+
+  console.log(
+    "Webhook Pagar.me: /api/webhooks/pagarme"
+  );
+
+  console.log("Usuários: /api/usuarios");
+  console.log("Perfis: /api/perfis");
+
+  console.log("------------------------------------");
+  console.log("WHATSAPP");
+
+  console.log(
+    "Webhook oficial: /api/webhooks/whatsapp"
+  );
+
+  console.log(
+    "QR iniciar: POST /api/whatsapp/sessoes/iniciar"
+  );
+
+  console.log(
+    "QR consultar: GET /api/whatsapp/sessoes/:sessaoId"
+  );
+
+  console.log(
+    "QR enviar: POST /api/whatsapp/sessoes/:sessaoId/enviar"
+  );
+
+  console.log(
+    "QR desconectar: DELETE /api/whatsapp/sessoes/:sessaoId"
+  );
+
+  console.log(
+    "Cloud API enviar: POST /api/whatsapp/enviar"
+  );
+
+  console.log(
+    "Teste: POST /api/whatsapp/teste"
+  );
+
+  console.log("------------------------------------");
+  console.log("META - INSTAGRAM E FACEBOOK");
+
+  console.log(
+    "Webhook GET: /api/webhooks/meta"
+  );
+
+  console.log(
+    "Webhook POST: /api/webhooks/meta"
+  );
+
+  console.log(
+    "Enviar mensagem: POST /api/meta/enviar"
+  );
+
+  console.log(
+    "Instagram autorizar: GET /api/meta/instagram/autorizar"
+  );
+
+  console.log(
+    "Instagram callback: GET /api/meta/instagram/callback"
+  );
+
+  console.log(
+    "Instagram desconectar: DELETE /api/meta/instagram/:id"
+  );
+
+  console.log(
+    "Facebook autorizar: GET /api/meta/facebook/autorizar"
+  );
+
+  console.log(
+    "Facebook callback: GET /api/meta/facebook/callback"
+  );
+
+  console.log(
+    "Facebook desconectar: DELETE /api/meta/facebook/:id"
+  );
+
+  console.log("====================================");
+});

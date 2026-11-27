@@ -1,3 +1,4 @@
+
 require("dotenv").config();
 
 const express = require("express");
@@ -38,8 +39,14 @@ const whatsappTesteRoutes = require(
 // META - INSTAGRAM E FACEBOOK
 // ========================================
 
+// Login, autorização, callbacks e desconexão.
 const metaAuthRoutes = require(
   "./src/routes/metaAuthRoutes"
+);
+
+// Recebimento de mensagens e eventos da Meta.
+const metaWebhookRoutes = require(
+  "./src/routes/metaWebhookRoutes"
 );
 
 // ========================================
@@ -156,18 +163,32 @@ app.use(helmet());
 
 app.use(cors(corsOptions));
 
+// ========================================
+// LIMITADOR DE REQUISIÇÕES
+// ========================================
+
+// Webhooks não entram no limite geral,
+// para evitar bloquear notificações da Meta,
+// WhatsApp e Pagar.me.
+
 app.use(
   rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 200,
     standardHeaders: "draft-8",
     legacyHeaders: false,
+
+    skip: (req) => {
+      return (
+        req.path.startsWith("/api/webhooks/")
+      );
+    },
   })
 );
 
 // ========================================
 // LEITURA DO CORPO DAS REQUISIÇÕES
-// IMPORTANTE PARA O WEBHOOK META
+// IMPORTANTE PARA ASSINATURA DO WEBHOOK META
 // ========================================
 
 app.use(
@@ -242,8 +263,36 @@ app.use(
 );
 
 // ========================================
-// META - INSTAGRAM E FACEBOOK
+// WEBHOOK META - INSTAGRAM E FACEBOOK
 // ========================================
+
+// URL de callback do webhook:
+// GET  /api/webhooks/meta
+// POST /api/webhooks/meta
+
+app.use(
+  "/api/webhooks/meta",
+  metaWebhookRoutes
+);
+
+// ========================================
+// META - AUTENTICAÇÃO E ENVIO
+// ========================================
+
+// Autorização Instagram:
+// GET /api/meta/instagram/autorizar
+// GET /api/meta/instagram/callback
+
+// Autorização Facebook:
+// GET /api/meta/facebook/autorizar
+// GET /api/meta/facebook/callback
+
+// Envio de mensagens:
+// POST /api/meta/enviar
+//
+// IMPORTANTE:
+// A rota POST /enviar precisa existir
+// dentro do metaAuthRoutes.js.
 
 app.use(
   "/api/meta",
@@ -280,6 +329,10 @@ app.get("/api/health", (req, res) => {
         Boolean(process.env.META_APP_ID) &&
         Boolean(process.env.META_APP_SECRET) &&
         Boolean(process.env.META_FACEBOOK_REDIRECT_URI),
+
+      metaWebhook:
+        Boolean(process.env.META_VERIFY_TOKEN) &&
+        Boolean(process.env.META_APP_SECRET),
     },
 
     data: new Date().toISOString(),
@@ -394,7 +447,15 @@ app.listen(PORT, () => {
   );
 
   console.log("------------------------------------");
-  console.log("META");
+  console.log("META - INSTAGRAM E FACEBOOK");
+
+  console.log(
+    "Webhook GET: /api/webhooks/meta"
+  );
+
+  console.log(
+    "Webhook POST: /api/webhooks/meta"
+  );
 
   console.log(
     "Instagram autorizar: GET /api/meta/instagram/autorizar"
@@ -418,6 +479,10 @@ app.listen(PORT, () => {
 
   console.log(
     "Facebook desconectar: DELETE /api/meta/facebook/:id"
+  );
+
+  console.log(
+    "Meta enviar: POST /api/meta/enviar"
   );
 
   console.log("====================================");

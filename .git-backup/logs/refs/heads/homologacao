@@ -1,0 +1,6 @@
+0000000000000000000000000000000000000000 0c5b4f52d3dc583127e765c54c671770ea7b26c3 felixmarketingdr-code <felixmarketingdr@gmail.com> 1794847322 -0300	branch: Created from HEAD
+0c5b4f52d3dc583127e765c54c671770ea7b26c3 a04172a8d8c8429255c835e4a6b2b69127dfeb28 felixmarketingdr-code <felixmarketingdr@gmail.com> 1794850081 -0300	commit: Adiciona frontend para ambiente de homologacao
+a04172a8d8c8429255c835e4a6b2b69127dfeb28 81f3807ea21c537b672965ace074d67c8d2cf316 felixmarketingdr-code <felixmarketingdr@gmail.com> 1794853152 -0300	commit: Corrige cadastro de usuarios e configuracao da API
+81f3807ea21c537b672965ace074d67c8d2cf316 b38dc8175c6340832c4e4edb95e46381791bb5cb felixmarketingdr-code <felixmarketingdr@gmail.com> 1794880807 -0300	commit: Corrige CORS e atualiza integracao do checkout
+b38dc8175c6340832c4e4edb95e46381791bb5cb 46ac866219cc33800c31017365cfe5b3b07d6b88 felixmarketingdr-code <felixmarketingdr@gmail.com> 1794913401 -0300	commit: Corrige CORS do backend da gestao
+46ac866219cc33800c31017365cfe5b3b07d6b88 cf126ed7af0c750e0ffb33c765b530a49940ba1f felixmarketingdr-code <felixmarketingdr@gmail.com> 1794913987 -0300	commit: Corrige CORS e checkout do sistema
