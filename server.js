@@ -15,8 +15,11 @@ const webhookRoutes = require("./src/routes/webhookRoutes");
 const usuariosRoutes = require("./src/routes/usuariosRoutes");
 const perfisRoutes = require("./src/routes/perfisRoutes");
 
-// NOVA ROTA: WEBHOOK DO WHATSAPP
+// WEBHOOK WHATSAPP
 const whatsappWebhookRoutes = require("./src/routes/whatsappWebhookRoutes");
+
+// TESTE DE ENVIO WHATSAPP
+const whatsappTesteRoutes = require("./src/routes/whatsappTesteRoutes");
 
 const app = express();
 
@@ -45,7 +48,6 @@ function normalizarOrigem(valor) {
 const origensConfiguradas = [
   "http://localhost:5173",
   "http://localhost:5174",
-
   ...separarOrigens(process.env.FRONTEND_URL),
   ...separarOrigens(process.env.FRONTEND_URLS),
 ];
@@ -69,7 +71,6 @@ console.log("------------------------------------");
 
 const corsOptions = {
   origin: (origin, callback) => {
-    // Permite requisições sem Origin, como chamadas internas.
     if (!origin) {
       return callback(null, true);
     }
@@ -119,10 +120,6 @@ app.use(helmet());
 // CORS
 // ========================================
 
-// Deve ficar antes do limitador e de todas as rotas.
-// O middleware cors responde automaticamente às requisições
-// OPTIONS de preflight do navegador.
-
 app.use(cors(corsOptions));
 
 // ========================================
@@ -142,8 +139,6 @@ app.use(
 // LEITURA DO CORPO DAS REQUISIÇÕES
 // ========================================
 
-// Mantém o JSON normal e guarda os bytes originais para
-// validar a assinatura X-Hub-Signature-256 enviada pela Meta.
 app.use(express.json({
   limit: "1mb",
   verify: (req, res, buffer) => {
@@ -155,21 +150,33 @@ app.use(express.json({
 // ROTAS DO SISTEMA
 // ========================================
 
-// Checkout e criação de pedidos Pagar.me
+// Checkout e pedidos Pagar.me
 app.use("/api/checkout", checkoutRoutes);
 
-// Webhook de notificações da Pagar.me
+// Webhook Pagar.me
 app.use("/api/webhooks/pagarme", webhookRoutes);
 
-// Gerenciamento de usuários
+// Usuários
 app.use("/api/usuarios", usuariosRoutes);
 
-// Gerenciamento de perfis e permissões
+// Perfis e permissões
 app.use("/api/perfis", perfisRoutes);
 
-// NOVA ROTA: WEBHOOK WHATSAPP CLOUD API
-// URL: https://SEU_BACKEND/api/webhooks/whatsapp
-app.use("/api/webhooks/whatsapp", whatsappWebhookRoutes);
+// ========================================
+// WHATSAPP CLOUD API
+// ========================================
+
+// Recebimento de eventos da Meta
+app.use(
+  "/api/webhooks/whatsapp",
+  whatsappWebhookRoutes
+);
+
+// Teste de envio de mensagem WhatsApp
+app.use(
+  "/api/whatsapp",
+  whatsappTesteRoutes
+);
 
 // ========================================
 // VERIFICAÇÃO DE FUNCIONAMENTO
@@ -220,22 +227,24 @@ app.use((error, req, res, next) => {
 });
 
 // ========================================
-// INICIALIZAÇÃO DO SERVIDOR
+// INICIALIZAÇÃO
 // ========================================
 
 app.listen(PORT, () => {
   console.log("------------------------------------");
   console.log("GESTÃO DOUTOR SAÚDE FAMILIAR");
   console.log("------------------------------------");
+
   console.log(`Servidor iniciado na porta ${PORT}`);
   console.log(`Ambiente: ${process.env.NODE_ENV || "development"}`);
+
   console.log("Health: /api/health");
   console.log("Checkout: /api/checkout");
-  console.log("Checkout exames: /api/checkout/exames");
-  console.log("Checkout consultas: /api/checkout/consultas");
-  console.log("Webhook: /api/webhooks/pagarme");
+  console.log("Webhook Pagar.me: /api/webhooks/pagarme");
   console.log("Webhook WhatsApp: /api/webhooks/whatsapp");
+  console.log("Teste WhatsApp: /api/whatsapp/teste");
   console.log("Usuários: /api/usuarios");
   console.log("Perfis: /api/perfis");
+
   console.log("------------------------------------");
 });
