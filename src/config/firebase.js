@@ -1,53 +1,22 @@
+import { initializeApp, getApps, getApp } from "firebase/app";
+import { getAuth } from "firebase/auth";
+import { getFirestore } from "firebase/firestore";
 
-require("dotenv").config();
-
-const {
-  initializeApp,
-  applicationDefault,
-  cert,
-  getApps,
-} = require("firebase-admin/app");
-
-const { getFirestore } = require("firebase-admin/firestore");
-const { getAuth } = require("firebase-admin/auth");
-
-const projectId = process.env.FIREBASE_PROJECT_ID;
-
-if (!projectId) {
-  throw new Error("FIREBASE_PROJECT_ID não configurado.");
-}
-
-let credential;
-
-if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-  try {
-    const serviceAccount = JSON.parse(
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-    );
-
-    if (serviceAccount.private_key) {
-      serviceAccount.private_key =
-        serviceAccount.private_key.replace(/\\n/g, "\n");
-    }
-
-    credential = cert(serviceAccount);
-  } catch (error) {
-    throw new Error(
-      "Não foi possível interpretar FIREBASE_SERVICE_ACCOUNT_JSON."
-    );
-  }
-} else {
-  credential = applicationDefault();
-}
+const firebaseConfig = {
+  apiKey: "AIzaSyARKsyp-fosNEOaNpFdACNboxCs4YdWEQk",
+  authDomain: "gestaodoutordetodos.firebaseapp.com",
+  projectId: "gestaodoutordetodos",
+  storageBucket: "gestaodoutordetodos.firebasestorage.app",
+  messagingSenderId: "965495796695",
+  appId: "1:965495796695:web:287d897da8158874239192",
+};
 
 const app = getApps().length
-  ? getApps()[0]
-  : initializeApp({
-      credential,
-      projectId,
-    });
+  ? getApp()
+  : initializeApp(firebaseConfig);
 
-const db = getFirestore(app);
-const auth = getAuth(app);
+export const auth = getAuth(app);
+export const db = getFirestore(app);
 
-module.exports = { app, db, auth };
+export default app;
+
