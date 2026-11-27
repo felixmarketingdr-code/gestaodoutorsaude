@@ -21,15 +21,14 @@ const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN;
 // ======================================================
 
 function validarAssinaturaMeta(req) {
-  if (!META_APP_SECRET || !req.rawBody) {
+  if (!META_APP_SECRET || !Buffer.isBuffer(req.rawBody)) {
     console.error(
-      "[Meta Webhook] Secret ou corpo original ausente."
+      "[Meta Webhook] App Secret ou corpo original ausente."
     );
     return false;
   }
 
-  const assinatura =
-    req.headers["x-hub-signature-256"];
+  const assinatura = req.headers["x-hub-signature-256"];
 
   if (!assinatura) return false;
 
@@ -37,15 +36,13 @@ function validarAssinaturaMeta(req) {
 
   if (
     partes.length !== 2 ||
-    partes[0] !== "sha256"
+    partes[0] !== "sha256" ||
+    !/^[a-f0-9]{64}$/i.test(partes[1])
   ) {
     return false;
   }
 
-  const assinaturaRecebida = Buffer.from(
-    partes[1],
-    "hex"
-  );
+  const assinaturaRecebida = Buffer.from(partes[1], "hex");
 
   const assinaturaEsperada = crypto
     .createHmac("sha256", META_APP_SECRET)
@@ -53,8 +50,7 @@ function validarAssinaturaMeta(req) {
     .digest();
 
   if (
-    assinaturaRecebida.length !==
-    assinaturaEsperada.length
+    assinaturaRecebida.length !== assinaturaEsperada.length
   ) {
     return false;
   }
@@ -78,13 +74,14 @@ router.get("/", (req, res) => {
   if (
     modo === "subscribe" &&
     META_VERIFY_TOKEN &&
-    token === META_VERIFY_TOKEN
+    token === META_VERIFY_TOKEN &&
+    desafio !== undefined
   ) {
     console.log(
-      "[Meta Webhook] Verificação concluída."
+      "[Meta Webhook] Verificação concluída com sucesso."
     );
 
-    return res.status(200).send(desafio);
+    return res.status(200).send(String(desafio));
   }
 
   console.warn(
@@ -99,9 +96,7 @@ router.get("/", (req, res) => {
 // ======================================================
 
 async function localizarIntegracao(canal, contaId) {
-  if (!canal || !contaId) {
-    return null;
-  }
+  if (!canal || !contaId) return null;
 
   const documentoId = `${canal}_${contaId}`;
 
@@ -118,11 +113,14 @@ async function localizarIntegracao(canal, contaId) {
     };
   }
 
-  // Instagram pode ser identificado pelo ID profissional.
+  // Localização alternativa para contas profissionais
+  // do Instagram vinculadas a uma Página.
+
   if (canal === "instagram") {
     const consulta = await db
       .collection("integracoes_meta_tokens")
       .where("instagramId", "==", contaId)
+      .where("tipo", "==", "instagram")
       .limit(1)
       .get();
 
@@ -135,7 +133,6 @@ async function localizarIntegracao(canal, contaId) {
       };
     }
 
-    // Algumas notificações podem identificar a Página.
     const consultaPagina = await db
       .collection("integracoes_meta_tokens")
       .where("pageId", "==", contaId)
@@ -212,14 +209,15 @@ function obterTextoMensagem(mensagem) {
       fallback: "Arquivo recebido",
     };
 
-    return (
-      nomes[anexo.type] ||
-      "Anexo recebido"
-    );
+    return nomes[anexo.type] || "Anexo recebido";
   }
 
   if (mensagem?.sticker_id) {
     return "Figurinha recebida";
+  }
+
+  if (mensagem?.reaction) {
+    return "Reação recebida";
   }
 
   return "Mensagem recebida";
@@ -264,8 +262,8 @@ async function gravarMensagem({
 
   const ehEco = mensagem.is_echo === true;
 
-  // Recebida: cliente é o remetente.
-  // Enviada: cliente é o destinatário.
+  // Mensagem recebida: o cliente é o remetente.
+  // Mensagem enviada: o cliente é o destinatário.
 
   const contatoId = ehEco
     ? destinatarioId
@@ -301,6 +299,9 @@ async function gravarMensagem({
 
   const identificadorSeguro = String(contatoId)
     .replace(/[^a-zA-Z0-9_-]/g, "_");
+
+  // Identificação da conversa por canal, empresa,
+  // conta conectada e contato.
 
   const conversaId = [
     canal,
@@ -342,7 +343,6 @@ async function gravarMensagem({
     metaMessageId: mensagemIdOriginal,
 
     anexo: mensagem.attachments?.[0] || null,
-
     anexos: mensagem.attachments || [],
 
     criadoEm: dataMensagem,
@@ -369,7 +369,6 @@ async function gravarMensagem({
     metaTokenId: integracao.id,
 
     pageId: integracao.pageId || null,
-
     instagramId: integracao.instagramId || null,
 
     ultimaMensagem: texto,
@@ -385,7 +384,8 @@ async function gravarMensagem({
     departamento: "atendimento",
   };
 
-  // Evitar duplicidade de mensagens.
+  // Evita gravar a mesma mensagem duas vezes.
+
   await db.runTransaction(async (transaction) => {
     const mensagemExistente =
       await transaction.get(mensagemRef);
@@ -414,14 +414,17 @@ async function gravarMensagem({
 }
 
 // ======================================================
-// ATUALIZAR STATUS DE ENTREGA E LEITURA
+// ATUALIZAR STATUS DE ENTREGA
 // ======================================================
 
 async function atualizarStatusMensagem({
   messageIds,
   status,
 }) {
-  if (!Array.isArray(messageIds) || !messageIds.length) {
+  if (
+    !Array.isArray(messageIds) ||
+    !messageIds.length
+  ) {
     return;
   }
 
@@ -477,9 +480,7 @@ async function processarEventosEntrada({
 }) {
   const contaId = String(entrada.id || "");
 
-  if (!contaId) {
-    return;
-  }
+  if (!contaId) return;
 
   const integracao = await localizarIntegracao(
     canal,
@@ -509,6 +510,7 @@ async function processarEventosEntrada({
   for (const evento of eventos) {
     try {
       // Mensagem recebida ou eco de mensagem enviada.
+
       if (evento.message) {
         await gravarMensagem({
           canal,
@@ -519,6 +521,7 @@ async function processarEventosEntrada({
       }
 
       // Confirmação de entrega.
+
       if (evento.delivery?.mids?.length) {
         await atualizarStatusMensagem({
           messageIds: evento.delivery.mids,
@@ -527,6 +530,8 @@ async function processarEventosEntrada({
       }
 
       // Confirmação de leitura.
+      // O webhook pode informar watermark, não o MID.
+
       if (evento.read?.mid) {
         await atualizarStatusMensagem({
           messageIds: [evento.read.mid],
@@ -534,15 +539,18 @@ async function processarEventosEntrada({
         });
       }
 
-      // Falha de envio.
-      if (evento.message?.is_echo === false &&
-          evento.message?.metadata?.error) {
+      if (evento.read?.watermark) {
+        console.log(
+          `[Meta Webhook] Evento de leitura recebido para ${canal}.`
+        );
+      }
+
+      if (evento.message?.metadata?.error) {
         console.warn(
           "[Meta Webhook] Evento com informação de erro:",
           evento.message.metadata.error
         );
       }
-
     } catch (error) {
       console.error(
         `[Meta Webhook] Erro no evento ${canal}:`,
@@ -582,7 +590,7 @@ async function processarEventoMeta(payload) {
     } catch (error) {
       console.error(
         `[Meta Webhook] Erro ao processar conta ${entrada.id}:`,
-        error.message
+        error.response?.data || error.message
       );
     }
   }
@@ -608,8 +616,7 @@ router.post("/", (req, res) => {
     return res.sendStatus(400);
   }
 
-  // Responder imediatamente para evitar reenvios
-  // enquanto o processamento é realizado.
+  // Confirma o recebimento para a Meta imediatamente.
 
   res.sendStatus(200);
 

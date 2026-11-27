@@ -2,7 +2,6 @@
 const express = require("express");
 const crypto = require("crypto");
 const axios = require("axios");
-
 const { getAuth } = require("firebase-admin/auth");
 const { db, Timestamp } = require("../config/firebaseAdmin");
 
@@ -12,11 +11,8 @@ const router = express.Router();
 // CONFIGURAÇÕES
 // ======================================================
 
-const GRAPH_VERSION =
-  process.env.META_GRAPH_API_VERSION || "v27.0";
-
-const GRAPH_URL =
-  `https://graph.facebook.com/${GRAPH_VERSION}`;
+const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || "v27.0";
+const GRAPH_URL = `https://graph.facebook.com/${GRAPH_VERSION}`;
 
 const META_APP_ID = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET;
@@ -333,10 +329,12 @@ router.get(
       url.searchParams.set("config_id", META_INSTAGRAM_CONFIG_ID);
       url.searchParams.set("redirect_uri", redirectUri);
       url.searchParams.set("response_type", "code");
+
       url.searchParams.set(
         "override_default_response_type",
         "true"
       );
+
       url.searchParams.set("state", state);
 
       return res.json({
@@ -419,6 +417,36 @@ async function buscarContasInstagram(accessToken) {
 }
 
 // ======================================================
+// FACEBOOK - INSCREVER PÁGINA NOS WEBHOOKS
+// ======================================================
+
+async function inscreverPaginaWebhook(pageId, pageToken) {
+  try {
+    await axios.post(
+      `${GRAPH_URL}/${pageId}/subscribed_apps`,
+      null,
+      {
+        params: {
+          subscribed_fields:
+            "messages,messaging_postbacks,message_echoes,message_deliveries,message_reads",
+          access_token: pageToken,
+        },
+        timeout: 20000,
+      }
+    );
+
+    return true;
+  } catch (error) {
+    console.error(
+      `[Meta] Falha ao inscrever Página ${pageId}:`,
+      error.response?.data || error.message
+    );
+
+    return false;
+  }
+}
+
+// ======================================================
 // INSTAGRAM - CALLBACK
 // ======================================================
 
@@ -478,6 +506,21 @@ router.get("/instagram/callback", async (req, res) => {
         usuarioId: dados.usuarioId,
         empresaId: dados.empresaId,
       });
+
+      // A Página vinculada também precisa estar inscrita
+      // nos eventos do aplicativo.
+      if (conta.pageId && conta.pageAccessToken) {
+        const inscrita = await inscreverPaginaWebhook(
+          conta.pageId,
+          conta.pageAccessToken
+        );
+
+        if (!inscrita) {
+          console.warn(
+            `[Meta Instagram] Não foi possível inscrever a Página vinculada ${conta.pageId}.`
+          );
+        }
+      }
 
       salvas++;
     }
@@ -616,35 +659,6 @@ async function buscarPaginasFacebook(accessToken) {
   );
 
   return response.data?.data || [];
-}
-
-// ======================================================
-// FACEBOOK - INSCREVER PÁGINA NOS WEBHOOKS
-// ======================================================
-
-async function inscreverPaginaWebhook(pageId, pageToken) {
-  try {
-    await axios.post(
-      `${GRAPH_URL}/${pageId}/subscribed_apps`,
-      null,
-      {
-        params: {
-          subscribed_fields: "messages,messaging_postbacks",
-          access_token: pageToken,
-        },
-        timeout: 20000,
-      }
-    );
-
-    return true;
-  } catch (error) {
-    console.error(
-      `[Meta Facebook] Falha ao inscrever Página ${pageId}:`,
-      error.response?.data || error.message
-    );
-
-    return false;
-  }
 }
 
 // ======================================================
@@ -864,8 +878,7 @@ router.post("/enviar", autenticar, async (req, res) => {
       });
     }
 
-    const url =
-      `${GRAPH_URL}/${contaRemetente}/messages`;
+    const url = `${GRAPH_URL}/${contaRemetente}/messages`;
 
     const payload = {
       recipient: {
