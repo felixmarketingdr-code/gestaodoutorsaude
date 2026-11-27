@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const express = require("express");
@@ -19,22 +18,18 @@ const perfisRoutes = require("./src/routes/perfisRoutes");
 // WHATSAPP
 // ========================================
 
-// Webhook oficial da Meta
 const whatsappWebhookRoutes = require(
   "./src/routes/whatsappWebhookRoutes"
 );
 
-// Envio pela WhatsApp Cloud API oficial
-const whatsappRoutes = require(
-  "./src/routes/whatsappRoutes"
-);
-
-// Conexões adicionais por QR Code
 const whatsappSessaoRoutes = require(
   "./src/routes/whatsappSessaoRoutes"
 );
 
-// Rota de teste existente
+const whatsappRoutes = require(
+  "./src/routes/whatsappRoutes"
+);
+
 const whatsappTesteRoutes = require(
   "./src/routes/whatsappTesteRoutes"
 );
@@ -70,7 +65,11 @@ function normalizarOrigem(valor) {
   try {
     return new URL(valor).origin;
   } catch {
-    console.warn("Origem inválida ignorada:", valor);
+    console.warn(
+      "[CORS] Origem inválida ignorada:",
+      valor
+    );
+
     return null;
   }
 }
@@ -90,24 +89,25 @@ const origensPermitidas = [
   ),
 ];
 
-console.log("------------------------------------");
-console.log("ORIGENS AUTORIZADAS PELO CORS:");
-console.log(origensPermitidas);
-console.log("------------------------------------");
+console.log(
+  "[CORS] Origens autorizadas:",
+  origensPermitidas
+);
 
 // ========================================
-// CONFIGURAÇÃO DO CORS
+// CORS
 // ========================================
 
 const corsOptions = {
   origin: (origin, callback) => {
-    // Permite requisições sem Origin,
-    // como chamadas servidor-servidor e webhooks.
+    // Webhooks e chamadas servidor-servidor
+    // podem não enviar Origin.
     if (!origin) {
       return callback(null, true);
     }
 
-    const origemNormalizada = normalizarOrigem(origin);
+    const origemNormalizada =
+      normalizarOrigem(origin);
 
     if (
       origemNormalizada &&
@@ -117,17 +117,17 @@ const corsOptions = {
     }
 
     console.error(
-      "ORIGEM BLOQUEADA PELO CORS:",
+      "[CORS] Origem bloqueada:",
       origin
     );
 
-    const erro = new Error(
+    const error = new Error(
       "Origem não autorizada pelo CORS."
     );
 
-    erro.status = 403;
+    error.status = 403;
 
-    return callback(erro);
+    return callback(error);
   },
 
   methods: [
@@ -149,20 +149,12 @@ const corsOptions = {
 };
 
 // ========================================
-// SEGURANÇA
+// MIDDLEWARES
 // ========================================
 
 app.use(helmet());
 
-// ========================================
-// CORS
-// ========================================
-
 app.use(cors(corsOptions));
-
-// ========================================
-// LIMITADOR DE REQUISIÇÕES
-// ========================================
 
 app.use(
   rateLimit({
@@ -175,7 +167,7 @@ app.use(
 
 // ========================================
 // LEITURA DO CORPO DAS REQUISIÇÕES
-// IMPORTANTE PARA O WEBHOOK DA META
+// IMPORTANTE PARA O WEBHOOK META
 // ========================================
 
 app.use(
@@ -192,54 +184,39 @@ app.use(
 // ROTAS PRINCIPAIS
 // ========================================
 
-// Checkout e pedidos Pagar.me
 app.use(
   "/api/checkout",
   checkoutRoutes
 );
 
-// Webhook Pagar.me
 app.use(
   "/api/webhooks/pagarme",
   webhookRoutes
 );
 
-// Usuários
 app.use(
   "/api/usuarios",
   usuariosRoutes
 );
 
-// Perfis e permissões
 app.use(
   "/api/perfis",
   perfisRoutes
 );
 
 // ========================================
-// WHATSAPP CLOUD API OFICIAL
+// WEBHOOK OFICIAL WHATSAPP CLOUD API
 // ========================================
 
-// Receber mensagens e eventos da Meta
 app.use(
   "/api/webhooks/whatsapp",
   whatsappWebhookRoutes
 );
 
-// Enviar mensagens pela Cloud API oficial
-app.use(
-  "/api/whatsapp",
-  whatsappRoutes
-);
-
 // ========================================
 // WHATSAPP POR QR CODE
+// REGISTRAR ANTES DAS ROTAS GENÉRICAS
 // ========================================
-
-// Iniciar sessão
-// Consultar QR Code e status
-// Enviar mensagem pela sessão
-// Desconectar sessão
 
 app.use(
   "/api/whatsapp",
@@ -247,7 +224,16 @@ app.use(
 );
 
 // ========================================
-// TESTE DE WHATSAPP EXISTENTE
+// WHATSAPP CLOUD API OFICIAL
+// ========================================
+
+app.use(
+  "/api/whatsapp",
+  whatsappRoutes
+);
+
+// ========================================
+// TESTE WHATSAPP EXISTENTE
 // ========================================
 
 app.use(
@@ -256,8 +242,7 @@ app.use(
 );
 
 // ========================================
-// AUTORIZAÇÃO META
-// INSTAGRAM E FACEBOOK
+// META - INSTAGRAM E FACEBOOK
 // ========================================
 
 app.use(
@@ -266,23 +251,35 @@ app.use(
 );
 
 // ========================================
-// VERIFICAÇÃO DE FUNCIONAMENTO
+// HEALTH CHECK
 // ========================================
 
 app.get("/api/health", (req, res) => {
   return res.status(200).json({
     sucesso: true,
+
     mensagem:
-      "Backend Gestão Doutor Saúde Familiar funcionando.",
+      "Backend Gestão Doutor Saúde funcionando.",
 
     ambiente:
       process.env.NODE_ENV || "development",
 
-    integracoes: {
-      whatsappCloudApi: true,
+    configuracao: {
+      whatsappCloudApi:
+        Boolean(process.env.WHATSAPP_ACCESS_TOKEN) &&
+        Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID),
+
       whatsappQrCode: true,
-      instagramOAuth: true,
-      facebookOAuth: true,
+
+      instagramOAuth:
+        Boolean(process.env.META_APP_ID) &&
+        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_INSTAGRAM_REDIRECT_URI),
+
+      facebookOAuth:
+        Boolean(process.env.META_APP_ID) &&
+        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_FACEBOOK_REDIRECT_URI),
     },
 
     data: new Date().toISOString(),
@@ -294,6 +291,10 @@ app.get("/api/health", (req, res) => {
 // ========================================
 
 app.use((req, res) => {
+  console.warn(
+    `[404] ${req.method} ${req.originalUrl}`
+  );
+
   return res.status(404).json({
     sucesso: false,
     mensagem: "Rota não encontrada.",
@@ -307,10 +308,12 @@ app.use((req, res) => {
 // ========================================
 
 app.use((error, req, res, next) => {
-  console.error(
-    "Erro no servidor:",
-    error
-  );
+  console.error("[SERVER ERROR]", {
+    metodo: req.method,
+    caminho: req.originalUrl,
+    mensagem: error.message,
+    stack: error.stack,
+  });
 
   if (res.headersSent) {
     return next(error);
@@ -333,9 +336,9 @@ app.use((error, req, res, next) => {
 // ========================================
 
 app.listen(PORT, () => {
-  console.log("------------------------------------");
-  console.log("GESTÃO DOUTOR SAÚDE FAMILIAR");
-  console.log("------------------------------------");
+  console.log("====================================");
+  console.log("GESTÃO DOUTOR SAÚDE");
+  console.log("====================================");
 
   console.log(
     `Servidor iniciado na porta ${PORT}`
@@ -346,64 +349,76 @@ app.listen(PORT, () => {
   );
 
   console.log("------------------------------------");
-  console.log("ROTAS DISPONÍVEIS");
-  console.log("------------------------------------");
+  console.log("ROTAS REGISTRADAS");
 
-  console.log("Health: /api/health");
+  console.log("Health: GET /api/health");
 
   console.log("Checkout: /api/checkout");
-  console.log("Webhook Pagar.me: /api/webhooks/pagarme");
+
+  console.log(
+    "Webhook Pagar.me: /api/webhooks/pagarme"
+  );
 
   console.log("Usuários: /api/usuarios");
   console.log("Perfis: /api/perfis");
 
   console.log("------------------------------------");
   console.log("WHATSAPP");
-  console.log("------------------------------------");
 
   console.log(
-    "Webhook: /api/webhooks/whatsapp"
+    "Webhook oficial: /api/webhooks/whatsapp"
   );
 
   console.log(
-    "Enviar Cloud API: /api/whatsapp/enviar"
+    "QR iniciar: POST /api/whatsapp/sessoes/iniciar"
   );
 
   console.log(
-    "Iniciar QR: /api/whatsapp/sessoes/iniciar"
+    "QR consultar: GET /api/whatsapp/sessoes/:sessaoId"
   );
 
   console.log(
-    "Consultar QR: /api/whatsapp/sessoes/:sessaoId"
+    "QR enviar: POST /api/whatsapp/sessoes/:sessaoId/enviar"
   );
 
   console.log(
-    "Enviar QR: /api/whatsapp/sessoes/:sessaoId/enviar"
+    "QR desconectar: DELETE /api/whatsapp/sessoes/:sessaoId"
   );
 
   console.log(
-    "Teste: /api/whatsapp/teste"
+    "Cloud API enviar: POST /api/whatsapp/enviar"
+  );
+
+  console.log(
+    "Teste: POST /api/whatsapp/teste"
   );
 
   console.log("------------------------------------");
   console.log("META");
-  console.log("------------------------------------");
 
   console.log(
-    "Instagram: /api/meta/instagram/autorizar"
+    "Instagram autorizar: GET /api/meta/instagram/autorizar"
   );
 
   console.log(
-    "Instagram callback: /api/meta/instagram/callback"
+    "Instagram callback: GET /api/meta/instagram/callback"
   );
 
   console.log(
-    "Facebook: /api/meta/facebook/autorizar"
+    "Instagram desconectar: DELETE /api/meta/instagram/:id"
   );
 
   console.log(
-    "Facebook callback: /api/meta/facebook/callback"
+    "Facebook autorizar: GET /api/meta/facebook/autorizar"
   );
 
-  console.log("------------------------------------");
+  console.log(
+    "Facebook callback: GET /api/meta/facebook/callback"
+  );
+
+  console.log(
+    "Facebook desconectar: DELETE /api/meta/facebook/:id"
+  );
+
+  console.log("====================================");
 });

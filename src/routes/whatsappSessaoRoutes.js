@@ -1,8 +1,6 @@
-
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
-const axios = require("axios");
 const pino = require("pino");
 const QRCode = require("qrcode");
 
@@ -12,7 +10,8 @@ const { db, Timestamp } = require("../config/firebaseAdmin");
 const router = express.Router();
 
 const SESSIONS_PATH = path.resolve(
-  process.env.WHATSAPP_SESSIONS_PATH || "./data/whatsapp-sessions"
+  process.env.WHATSAPP_SESSIONS_PATH ||
+    "./data/whatsapp-sessions"
 );
 
 const DEPARTAMENTOS = [
@@ -23,7 +22,6 @@ const DEPARTAMENTOS = [
 ];
 
 const sessoes = new Map();
-
 let baileysModule = null;
 
 // ========================================
@@ -53,12 +51,12 @@ async function autenticar(req, res, next) {
   }
 
   try {
-    const token = authorization.slice(7).trim();
+    req.usuario = await getAuth().verifyIdToken(
+      authorization.slice(7).trim()
+    );
 
-    req.usuario = await getAuth().verifyIdToken(token);
-
-    next();
-  } catch (error) {
+    return next();
+  } catch {
     return res.status(401).json({
       sucesso: false,
       mensagem: "Sessão inválida ou expirada.",
@@ -167,17 +165,24 @@ async function atualizarCanal(sessao, dados) {
 // SALVAR MENSAGEM RECEBIDA
 // ========================================
 
-async function salvarMensagemRecebida(sessao, mensagem, getContentType) {
-  const chave = mensagem.key || {};
+async function salvarMensagemRecebida(
+  sessao,
+  mensagem,
+  getContentType
+) {
+  const key = mensagem.key || {};
 
-  if (chave.fromMe || !chave.remoteJid) {
+  if (key.fromMe || !key.remoteJid) {
     return;
   }
 
-  const jid = String(chave.remoteJid);
+  const jid = String(key.remoteJid);
 
   // Ignora grupos e listas de transmissão.
-  if (jid.endsWith("@g.us") || jid.endsWith("@broadcast")) {
+  if (
+    jid.endsWith("@g.us") ||
+    jid.endsWith("@broadcast")
+  ) {
     return;
   }
 
@@ -190,35 +195,38 @@ async function salvarMensagemRecebida(sessao, mensagem, getContentType) {
   }
 
   const messageId = String(
-    chave.id || `${telefone}_${Date.now()}`
+    key.id || `${telefone}_${Date.now()}`
   );
 
-  const texto = extrairTexto(mensagem, getContentType);
-
-  const conversationId = `whatsapp_${telefone}`;
+  const texto = extrairTexto(
+    mensagem,
+    getContentType
+  );
 
   const conversaRef = db
     .collection("atendimento_conversas")
-    .doc(conversationId);
-
-  const messageDocumentId = messageId.replace(
-    /[^a-zA-Z0-9_-]/g,
-    "_"
-  );
+    .doc(`whatsapp_${telefone}`);
 
   const mensagemRef = conversaRef
     .collection("mensagens")
-    .doc(messageDocumentId);
+    .doc(
+      messageId.replace(/[^a-zA-Z0-9_-]/g, "_")
+    );
 
   await db.runTransaction(async (transaction) => {
-    const mensagemExistente = await transaction.get(mensagemRef);
-    const conversaSnapshot = await transaction.get(conversaRef);
+    const mensagemExistente = await transaction.get(
+      mensagemRef
+    );
 
     if (mensagemExistente.exists) {
       return;
     }
 
-    const conversaExistente = conversaSnapshot.exists
+    const conversaSnapshot = await transaction.get(
+      conversaRef
+    );
+
+    const conversa = conversaSnapshot.exists
       ? conversaSnapshot.data()
       : {};
 
@@ -230,14 +238,14 @@ async function salvarMensagemRecebida(sessao, mensagem, getContentType) {
         canal: "whatsapp",
         contatoNome:
           mensagem.pushName ||
-          conversaExistente.contatoNome ||
+          conversa.contatoNome ||
           telefone,
         telefone,
         ultimaMensagem: texto,
         atualizadoEm: criadoEm,
         ultimaMensagemId: messageId,
         departamento:
-          conversaExistente.departamento ||
+          conversa.departamento ||
           sessao.departamento,
         numeroConectadoId: sessao.sessaoId,
         status: "aberta",
@@ -266,7 +274,7 @@ async function salvarMensagemRecebida(sessao, mensagem, getContentType) {
 }
 
 // ========================================
-// INICIAR CONEXÃO
+// INICIAR CONEXÃO BAILEYS
 // ========================================
 
 async function iniciarConexao(sessao) {
@@ -282,27 +290,34 @@ async function iniciarConexao(sessao) {
     recursive: true,
   });
 
-  const { state, saveCreds } = await useMultiFileAuthState(
-    sessao.pasta
-  );
+  const { state, saveCreds } =
+    await useMultiFileAuthState(sessao.pasta);
 
-  let versao;
+  let version;
 
-  try {
-    const resultado = await fetchLatestBaileysVersion();
-    versao = resultado.version;
-  } catch (error) {
-    console.warn(
-      "[WhatsApp QR] Não foi possível consultar a versão mais recente."
-    );
+  if (typeof fetchLatestBaileysVersion === "function") {
+    try {
+      version = (
+        await fetchLatestBaileysVersion()
+      ).version;
+    } catch (error) {
+      console.warn(
+        "[WhatsApp QR] Não foi possível consultar a versão do WhatsApp:",
+        error.message
+      );
+    }
   }
 
   const socket = makeWASocket({
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    ...(versao ? { version: versao } : {}),
-    browser: ["Gestão Doutor Saúde", "Chrome", "1.0.0"],
+    ...(version ? { version } : {}),
+    browser: [
+      "Gestão Doutor Saúde",
+      "Chrome",
+      "1.0.0",
+    ],
     markOnlineOnConnect: false,
     syncFullHistory: false,
   });
@@ -312,57 +327,70 @@ async function iniciarConexao(sessao) {
 
   socket.ev.on("creds.update", saveCreds);
 
-  socket.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+  socket.ev.on(
+    "connection.update",
+    async (update) => {
+      const {
+        connection,
+        lastDisconnect,
+        qr,
+      } = update;
 
-    if (qr) {
-      try {
-        sessao.qrCode = await QRCode.toDataURL(qr);
-        sessao.status = "aguardando_qr";
+      if (qr && !sessao.encerrando) {
+        try {
+          sessao.qrCode = await QRCode.toDataURL(qr);
+          sessao.status = "aguardando_qr";
+
+          await atualizarCanal(sessao, {
+            status: "aguardando_qr",
+            ativo: true,
+          });
+        } catch (error) {
+          console.error(
+            "[WhatsApp QR] Erro ao gerar QR:",
+            error.message
+          );
+        }
+      }
+
+      if (
+        connection === "open" &&
+        !sessao.encerrando
+      ) {
+        sessao.status = "conectado";
+        sessao.qrCode = null;
 
         await atualizarCanal(sessao, {
-          status: "aguardando_qr",
+          status: "conectado",
           ativo: true,
         });
-      } catch (error) {
-        console.error(
-          "[WhatsApp QR] Erro ao gerar QR Code:",
-          error.message
+
+        console.log(
+          `[WhatsApp QR] ${sessao.telefone} conectado.`
         );
       }
-    }
 
-    if (connection === "open") {
-      sessao.status = "conectado";
-      sessao.qrCode = null;
+      if (connection === "close") {
+        sessao.socket = null;
 
-      await atualizarCanal(sessao, {
-        status: "conectado",
-        ativo: true,
-      });
+        if (sessao.encerrando) {
+          return;
+        }
 
-      console.log(
-        `[WhatsApp QR] ${sessao.telefone} conectado.`
-      );
-    }
+        const code =
+          lastDisconnect?.error?.output?.statusCode;
 
-    if (connection === "close") {
-      const codigo = lastDisconnect?.error?.output?.statusCode;
+        if (code === DisconnectReason?.loggedOut) {
+          sessao.status = "desconectado";
 
-      sessao.socket = null;
+          await atualizarCanal(sessao, {
+            status: "desconectado",
+            ativo: false,
+          });
 
-      if (codigo === DisconnectReason.loggedOut) {
-        sessao.status = "desconectado";
+          return;
+        }
 
-        await atualizarCanal(sessao, {
-          status: "desconectado",
-          ativo: false,
-        });
-
-        console.warn(
-          `[WhatsApp QR] Sessão encerrada: ${sessao.telefone}`
-        );
-      } else {
         sessao.status = "reconectando";
 
         await atualizarCanal(sessao, {
@@ -371,37 +399,45 @@ async function iniciarConexao(sessao) {
         });
 
         setTimeout(() => {
-          iniciarConexao(sessao).catch((error) => {
-            console.error(
-              "[WhatsApp QR] Erro na reconexão:",
-              error.message
-            );
-          });
+          if (!sessao.encerrando) {
+            iniciarConexao(sessao).catch((error) => {
+              console.error(
+                "[WhatsApp QR] Erro na reconexão:",
+                error.message
+              );
+            });
+          }
         }, 3000);
       }
     }
-  });
+  );
 
-  socket.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") {
-      return;
-    }
+  socket.ev.on(
+    "messages.upsert",
+    async ({ messages, type }) => {
+      if (
+        type !== "notify" ||
+        sessao.encerrando
+      ) {
+        return;
+      }
 
-    for (const mensagem of messages || []) {
-      try {
-        await salvarMensagemRecebida(
-          sessao,
-          mensagem,
-          getContentType
-        );
-      } catch (error) {
-        console.error(
-          "[WhatsApp QR] Erro ao salvar mensagem:",
-          error.message
-        );
+      for (const message of messages || []) {
+        try {
+          await salvarMensagemRecebida(
+            sessao,
+            message,
+            getContentType
+          );
+        } catch (error) {
+          console.error(
+            "[WhatsApp QR] Erro ao salvar mensagem:",
+            error.message
+          );
+        }
       }
     }
-  });
+  );
 
   return socket;
 }
@@ -411,123 +447,170 @@ async function iniciarConexao(sessao) {
 // POST /api/whatsapp/sessoes/iniciar
 // ========================================
 
-router.post("/sessoes/iniciar", autenticar, async (req, res) => {
-  try {
-    const nome = String(req.body.nome || "").trim();
-    const telefone = normalizarTelefone(req.body.telefone);
-    const departamento = String(
-      req.body.departamento || ""
-    ).toLowerCase();
+router.post(
+  "/sessoes/iniciar",
+  autenticar,
+  async (req, res) => {
+    try {
+      const nome = String(
+        req.body.nome || ""
+      ).trim();
 
-    if (!nome || !telefone) {
-      return res.status(400).json({
-        sucesso: false,
-        mensagem: "Informe o nome e o telefone.",
-      });
-    }
+      const telefone = normalizarTelefone(
+        req.body.telefone
+      );
 
-    if (!/^\d{10,15}$/.test(telefone)) {
-      return res.status(400).json({
-        sucesso: false,
-        mensagem: "Telefone inválido. Informe DDI e DDD.",
-      });
-    }
+      const departamento = String(
+        req.body.departamento || ""
+      ).toLowerCase();
 
-    if (!departamentoValido(departamento)) {
-      return res.status(400).json({
-        sucesso: false,
-        mensagem: "Departamento inválido.",
-      });
-    }
+      if (
+        !nome ||
+        !/^\d{10,15}$/.test(telefone)
+      ) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem:
+            "Informe nome e telefone com DDI e DDD válidos.",
+        });
+      }
 
-    const sessaoId = criarSessaoId(telefone);
+      if (!departamentoValido(departamento)) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem: "Departamento inválido.",
+        });
+      }
 
-    const sessaoExistente = sessoes.get(sessaoId);
+      const sessaoId = criarSessaoId(telefone);
 
-    if (
-      sessaoExistente &&
-      ["conectado", "conectando", "aguardando_qr"].includes(
-        sessaoExistente.status
-      )
-    ) {
-      return res.status(200).json({
-        sucesso: true,
-        mensagem: "Esta sessão já está em andamento.",
+      const canalRef = db
+        .collection("atendimento_canais")
+        .doc(sessaoId);
+
+      const canalSnapshot = await canalRef.get();
+
+      const canalAtual = canalSnapshot.exists
+        ? canalSnapshot.data()
+        : null;
+
+      if (
+        canalAtual?.ativo === true &&
+        canalAtual?.status === "conectado" &&
+        !sessoes.has(sessaoId)
+      ) {
+        return res.status(409).json({
+          sucesso: false,
+          mensagem:
+            "Este número já consta como conectado no cadastro. Reinicie a sessão do servidor ou desconecte o número antes de gerar outro QR.",
+        });
+      }
+
+      const existing = sessoes.get(sessaoId);
+
+      if (
+        existing &&
+        [
+          "conectado",
+          "conectando",
+          "aguardando_qr",
+          "reconectando",
+        ].includes(existing.status)
+      ) {
+        return res.status(200).json({
+          sucesso: true,
+          mensagem:
+            "Esta sessão já está em andamento.",
+          sessaoId,
+          status: existing.status,
+          qrCode: existing.qrCode || null,
+        });
+      }
+
+      const sessao = {
         sessaoId,
-        status: sessaoExistente.status,
-        qrCode: sessaoExistente.qrCode || null,
+        nome,
+        telefone,
+        departamento,
+        criadoPor: req.usuario.uid,
+        status: "iniciando",
+        qrCode: null,
+        socket: null,
+        encerrando: false,
+        pasta: path.join(
+          SESSIONS_PATH,
+          sessaoId
+        ),
+      };
+
+      sessoes.set(sessaoId, sessao);
+
+      await atualizarCanal(sessao, {
+        status: "iniciando",
+        ativo: true,
+      });
+
+      await iniciarConexao(sessao);
+
+      return res.status(202).json({
+        sucesso: true,
+        mensagem:
+          "Conexão iniciada. Aguarde o QR Code.",
+        sessaoId,
+        status: sessao.status,
+        qrCode: sessao.qrCode,
+      });
+    } catch (error) {
+      console.error(
+        "[WhatsApp QR] Erro ao iniciar sessão:",
+        error
+      );
+
+      return res.status(500).json({
+        sucesso: false,
+        mensagem:
+          "Não foi possível iniciar a sessão.",
+        detalhe: error.message,
       });
     }
-
-    const sessao = {
-      sessaoId,
-      nome,
-      telefone,
-      departamento,
-      status: "iniciando",
-      qrCode: null,
-      socket: null,
-      pasta: path.join(SESSIONS_PATH, sessaoId),
-    };
-
-    sessoes.set(sessaoId, sessao);
-
-    await atualizarCanal(sessao, {
-      status: "iniciando",
-      ativo: true,
-    });
-
-    await iniciarConexao(sessao);
-
-    return res.status(202).json({
-      sucesso: true,
-      mensagem: "Conexão iniciada. Aguarde o QR Code.",
-      sessaoId,
-      status: sessao.status,
-      qrCode: sessao.qrCode,
-    });
-  } catch (error) {
-    console.error(
-      "[WhatsApp QR] Erro ao iniciar sessão:",
-      error
-    );
-
-    return res.status(500).json({
-      sucesso: false,
-      mensagem: "Não foi possível iniciar a sessão.",
-      detalhe: error.message,
-    });
   }
-});
+);
 
 // ========================================
 // CONSULTAR ESTADO E QR CODE
 // GET /api/whatsapp/sessoes/:sessaoId
 // ========================================
 
-router.get("/sessoes/:sessaoId", autenticar, async (req, res) => {
-  const sessao = sessoes.get(req.params.sessaoId);
+router.get(
+  "/sessoes/:sessaoId",
+  autenticar,
+  async (req, res) => {
+    const sessao = sessoes.get(
+      req.params.sessaoId
+    );
 
-  if (!sessao) {
-    return res.status(404).json({
-      sucesso: false,
-      mensagem: "Sessão não encontrada neste servidor.",
+    if (!sessao) {
+      return res.status(404).json({
+        sucesso: false,
+        mensagem:
+          "Sessão não encontrada neste processo do servidor.",
+      });
+    }
+
+    return res.status(200).json({
+      sucesso: true,
+      sessaoId: sessao.sessaoId,
+      nome: sessao.nome,
+      telefone: sessao.telefone,
+      departamento: sessao.departamento,
+      status: sessao.status,
+      qrCode: sessao.qrCode || null,
     });
   }
-
-  return res.status(200).json({
-    sucesso: true,
-    sessaoId: sessao.sessaoId,
-    nome: sessao.nome,
-    telefone: sessao.telefone,
-    departamento: sessao.departamento,
-    status: sessao.status,
-    qrCode: sessao.qrCode || null,
-  });
-});
+);
 
 // ========================================
-// ENVIAR MENSAGEM POR SESSÃO QR
+// ENVIAR MENSAGEM PELA SESSÃO QR
 // POST /api/whatsapp/sessoes/:sessaoId/enviar
 // ========================================
 
@@ -536,88 +619,110 @@ router.post(
   autenticar,
   async (req, res) => {
     try {
-      const sessao = sessoes.get(req.params.sessaoId);
+      const sessao = sessoes.get(
+        req.params.sessaoId
+      );
 
-      if (!sessao || sessao.status !== "conectado" || !sessao.socket) {
+      if (
+        !sessao ||
+        sessao.status !== "conectado" ||
+        !sessao.socket
+      ) {
         return res.status(409).json({
           sucesso: false,
-          mensagem: "Número WhatsApp não está conectado.",
+          mensagem:
+            "Número WhatsApp não está conectado neste processo do servidor.",
         });
       }
 
-      const telefone = normalizarTelefone(req.body.telefone);
-      const texto = String(req.body.texto || "").trim();
+      const telefone = normalizarTelefone(
+        req.body.telefone
+      );
 
-      if (!/^\d{10,15}$/.test(telefone) || !texto) {
+      const texto = String(
+        req.body.texto || ""
+      ).trim();
+
+      if (
+        !/^\d{10,15}$/.test(telefone) ||
+        !texto ||
+        texto.length > 4096
+      ) {
         return res.status(400).json({
           sucesso: false,
-          mensagem: "Telefone ou mensagem inválidos.",
+          mensagem:
+            "Telefone ou mensagem inválidos.",
         });
       }
 
-      if (texto.length > 4096) {
-        return res.status(400).json({
-          sucesso: false,
-          mensagem: "Mensagem ultrapassa o limite permitido.",
-        });
-      }
-
-      const resultado = await sessao.socket.sendMessage(
+      const result = await sessao.socket.sendMessage(
         `${telefone}@s.whatsapp.net`,
         { text: texto }
       );
 
-      const conversationId = `whatsapp_${telefone}`;
-
-      const conversaRef = db
+      const conversationRef = db
         .collection("atendimento_conversas")
-        .doc(conversationId);
+        .doc(`whatsapp_${telefone}`);
 
-      const criadoEm = Timestamp.now();
-      const messageId = resultado?.key?.id || `qr_${Date.now()}`;
+      const createdAt = Timestamp.now();
 
-      const mensagemRef = conversaRef
+      const messageId =
+        result?.key?.id || `qr_${Date.now()}`;
+
+      const messageRef = conversationRef
         .collection("mensagens")
-        .doc(messageId.replace(/[^a-zA-Z0-9_-]/g, "_"));
-
-      const snapshot = await conversaRef.get();
-
-      if (!snapshot.exists) {
-        await conversaRef.set({
-          canal: "whatsapp",
-          telefone,
-          contatoNome: telefone,
-          departamento: sessao.departamento,
-          numeroConectadoId: sessao.sessaoId,
-          status: "aberta",
-        });
-      }
-
-      await db.runTransaction(async (transaction) => {
-        transaction.set(mensagemRef, {
-          direcao: "enviada",
-          texto,
-          conteudo: texto,
-          tipo: "text",
-          canal: "whatsapp",
-          telefone,
-          numeroConectadoId: sessao.sessaoId,
-          metaMessageId: messageId,
-          criadoEm,
-          status: "enviada",
-          enviadoPor: req.usuario.uid,
-        });
-
-        transaction.set(
-          conversaRef,
-          {
-            ultimaMensagem: texto,
-            atualizadoEm: criadoEm,
-            ultimaMensagemId: messageId,
-          },
-          { merge: true }
+        .doc(
+          messageId.replace(
+            /[^a-zA-Z0-9_-]/g,
+            "_"
+          )
         );
-      });
+
+      await db.runTransaction(
+        async (transaction) => {
+          const conversationSnapshot =
+            await transaction.get(conversationRef);
+
+          const conversation =
+            conversationSnapshot.exists
+              ? conversationSnapshot.data()
+              : {};
+
+          transaction.set(
+            conversationRef,
+            {
+              canal: "whatsapp",
+              telefone,
+              contatoNome:
+                conversation.contatoNome ||
+                telefone,
+              departamento:
+                conversation.departamento ||
+                sessao.departamento,
+              numeroConectadoId: sessao.sessaoId,
+              status: "aberta",
+              ultimaMensagem: texto,
+              atualizadoEm: createdAt,
+              ultimaMensagemId: messageId,
+            },
+            { merge: true }
+          );
+
+          transaction.set(messageRef, {
+            direcao: "enviada",
+            texto,
+            conteudo: texto,
+            tipo: "text",
+            canal: "whatsapp",
+            telefone,
+            numeroConectadoId: sessao.sessaoId,
+            metaMessageId: messageId,
+            criadoEm: createdAt,
+            status: "enviada",
+            enviadoPor: req.usuario.uid,
+          });
+        }
+      );
 
       return res.status(200).json({
         sucesso: true,
@@ -640,7 +745,7 @@ router.post(
 );
 
 // ========================================
-// DESCONECTAR SESSÃO
+// DESCONECTAR SESSÃO QR
 // DELETE /api/whatsapp/sessoes/:sessaoId
 // ========================================
 
@@ -648,42 +753,126 @@ router.delete(
   "/sessoes/:sessaoId",
   autenticar,
   async (req, res) => {
-    try {
-      const sessao = sessoes.get(req.params.sessaoId);
+    const sessaoId = String(
+      req.params.sessaoId || ""
+    );
 
-      if (!sessao) {
+    // Proteção para nunca atingir o WhatsApp Cloud oficial.
+    if (!/^wa_qr_\d{10,15}$/.test(sessaoId)) {
+      return res.status(400).json({
+        sucesso: false,
+        mensagem:
+          "Identificador de sessão QR inválido. O WhatsApp oficial principal não pode ser desconectado por esta rota.",
+      });
+    }
+
+    try {
+      const canalRef = db
+        .collection("atendimento_canais")
+        .doc(sessaoId);
+
+      const canalSnapshot = await canalRef.get();
+
+      if (!canalSnapshot.exists) {
         return res.status(404).json({
           sucesso: false,
-          mensagem: "Sessão não encontrada.",
+          mensagem:
+            "Número não encontrado no cadastro.",
         });
       }
 
-      if (sessao.socket) {
-        await sessao.socket.logout();
+      const canal = canalSnapshot.data() || {};
+
+      const isAdmin =
+        req.usuario.admin === true ||
+        req.usuario.gestor === true;
+
+      if (
+        canal.conectadoPor &&
+        canal.conectadoPor !== req.usuario.uid &&
+        !isAdmin
+      ) {
+        return res.status(403).json({
+          sucesso: false,
+          mensagem:
+            "Você não tem permissão para desconectar este número.",
+        });
       }
 
-      sessoes.delete(req.params.sessaoId);
+      if (
+        canal.provider !== "WhatsApp Web - Baileys" &&
+        !canal.sessaoId
+      ) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem:
+            "Este cadastro não é uma sessão QR do WhatsApp.",
+        });
+      }
 
-      await atualizarCanal(sessao, {
-        status: "desconectado",
-        ativo: false,
+      const sessao = sessoes.get(sessaoId);
+
+      if (sessao) {
+        sessao.encerrando = true;
+
+        if (sessao.socket) {
+          try {
+            await sessao.socket.logout();
+          } catch (error) {
+            console.warn(
+              "[WhatsApp QR] Logout remoto não concluiu; encerrando estado local:",
+              error.message
+            );
+
+            try {
+              sessao.socket.end(undefined);
+            } catch {}
+          }
+        }
+
+        sessoes.delete(sessaoId);
+      }
+
+      // Apaga somente as credenciais desta sessão QR.
+      // As conversas e mensagens continuam preservadas.
+      const pasta = path.join(
+        SESSIONS_PATH,
+        sessaoId
+      );
+
+      await fs.promises.rm(pasta, {
+        recursive: true,
+        force: true,
       });
+
+      await canalRef.set(
+        {
+          status: "desconectado",
+          ativo: false,
+          desconectadoEm: Timestamp.now(),
+          desconectadoPor: req.usuario.uid,
+        },
+        { merge: true }
+      );
 
       return res.status(200).json({
         sucesso: true,
-        mensagem: "Número desconectado.",
+        mensagem:
+          "Número desconectado e credenciais locais da sessão removidas. O histórico das conversas foi preservado.",
       });
     } catch (error) {
+      console.error(
+        "[WhatsApp QR] Erro ao desconectar sessão:",
+        error.message
+      );
+
       return res.status(500).json({
         sucesso: false,
-        mensagem: "Erro ao desconectar número.",
+        mensagem:
+          "Erro ao desconectar número.",
       });
     }
   }
 );
-
-// ========================================
-// EXPORTAR ROTAS
-// ========================================
 
 module.exports = router;
