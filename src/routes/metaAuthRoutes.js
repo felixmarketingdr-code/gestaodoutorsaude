@@ -1,32 +1,45 @@
+
 const express = require("express");
 const crypto = require("crypto");
 const axios = require("axios");
+
 const { getAuth } = require("firebase-admin/auth");
 const { db, Timestamp } = require("../config/firebaseAdmin");
 
 const router = express.Router();
 
-const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || "v23.0";
-const GRAPH_URL = `https://graph.facebook.com/${GRAPH_VERSION}`;
+// ======================================================
+// CONFIGURAÇÕES GERAIS
+// ======================================================
+
+const GRAPH_VERSION =
+  process.env.META_GRAPH_API_VERSION || "v27.0";
+
+const GRAPH_URL =
+  `https://graph.facebook.com/${GRAPH_VERSION}`;
+
 const META_APP_ID = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET;
+
+// ID da configuração de Login Unificado do Instagram.
+// É diferente do ID do aplicativo.
+const META_INSTAGRAM_CONFIG_ID =
+  process.env.META_INSTAGRAM_CONFIG_ID;
+
 const FRONTEND_URL = (
   process.env.FRONTEND_URL || "http://localhost:5173"
 ).replace(/\/+$/, "");
 
-const META_SCOPES = [
+const FACEBOOK_SCOPES = [
   "pages_show_list",
   "pages_read_engagement",
   "pages_manage_metadata",
   "pages_messaging",
-  "instagram_basic",
-  "instagram_manage_messages",
-  "business_management",
 ].join(",");
 
-// ========================================
+// ======================================================
 // AUTENTICAÇÃO FIREBASE
-// ========================================
+// ======================================================
 
 function autenticar(req, res, next) {
   const authorization = req.headers.authorization || "";
@@ -45,77 +58,88 @@ function autenticar(req, res, next) {
       next();
     })
     .catch(() => {
-      res.status(401).json({
+      return res.status(401).json({
         sucesso: false,
         mensagem: "Sessão inválida ou expirada.",
       });
     });
 }
 
-// ========================================
-// CONFIGURAR REDIRECT URI
-// ========================================
+// ======================================================
+// IDENTIFICAÇÃO DA EMPRESA
+// ======================================================
+
+function obterEmpresaId(usuario) {
+  return (
+    usuario.empresaId ||
+    usuario.tenantId ||
+    usuario.uid
+  );
+}
+
+// ======================================================
+// URLS DE RETORNO
+// ======================================================
 
 function obterRedirectUri(tipo) {
-  const key =
+  const variavel =
     tipo === "instagram"
       ? "META_INSTAGRAM_REDIRECT_URI"
       : "META_FACEBOOK_REDIRECT_URI";
 
-  const value = process.env[key];
+  const valor = process.env[variavel];
 
-  if (!value) {
-    const error = new Error(
-      `Variável ${key} não configurada no Render.`
+  if (!valor) {
+    throw new Error(
+      `Configure ${variavel} no Render.`
     );
-    error.status = 500;
-    throw error;
   }
 
-  let parsed;
+  let url;
 
   try {
-    parsed = new URL(value);
+    url = new URL(valor);
   } catch {
-    const error = new Error(
-      `${key} precisa ser uma URL HTTPS válida.`
+    throw new Error(
+      `${variavel} não contém uma URL válida.`
     );
-    error.status = 500;
-    throw error;
   }
 
   if (
-    parsed.protocol !== "https:" &&
-    parsed.hostname !== "localhost"
+    url.protocol !== "https:" &&
+    url.hostname !== "localhost"
   ) {
-    const error = new Error(
-      `${key} precisa usar HTTPS em produção.`
+    throw new Error(
+      `${variavel} precisa utilizar HTTPS.`
     );
-    error.status = 500;
-    throw error;
   }
 
-  return parsed.toString();
+  return url.toString();
 }
 
-// ========================================
-// ESTADO OAUTH
-// ========================================
+// ======================================================
+// ESTADO OAUTH SEGURO E DE USO ÚNICO
+// ======================================================
 
-function criarEstado(tipo, usuarioId) {
+async function criarEstado(tipo, usuario) {
   if (!META_APP_SECRET) {
     throw new Error(
       "META_APP_SECRET não configurado no Render."
     );
   }
 
+  const nonce = crypto.randomBytes(32).toString("hex");
+
+  const dados = {
+    tipo,
+    usuarioId: usuario.uid,
+    empresaId: obterEmpresaId(usuario),
+    criadoEm: Date.now(),
+    nonce,
+  };
+
   const payload = Buffer.from(
-    JSON.stringify({
-      tipo,
-      usuarioId,
-      criadoEm: Date.now(),
-      nonce: crypto.randomBytes(24).toString("hex"),
-    })
+    JSON.stringify(dados)
   ).toString("base64url");
 
   const assinatura = crypto
@@ -123,10 +147,24 @@ function criarEstado(tipo, usuarioId) {
     .update(payload)
     .digest("hex");
 
+  // Registro temporário para impedir reutilização do state.
+  await db
+    .collection("meta_oauth_states")
+    .doc(nonce)
+    .set({
+      tipo,
+      usuarioId: dados.usuarioId,
+      empresaId: dados.empresaId,
+      criadoEm: Timestamp.now(),
+      expiraEm: Timestamp.fromMillis(
+        Date.now() + 10 * 60 * 1000
+      ),
+    });
+
   return `${payload}.${assinatura}`;
 }
 
-function validarEstado(estado) {
+async function validarEConsumirEstado(estado, tipoEsperado) {
   if (!estado || !META_APP_SECRET) {
     throw new Error("Estado OAuth inválido.");
   }
@@ -139,24 +177,22 @@ function validarEstado(estado) {
 
   const [payload, assinatura] = partes;
 
-  const esperada = crypto
+  const assinaturaEsperada = crypto
     .createHmac("sha256", META_APP_SECRET)
     .update(payload)
     .digest("hex");
 
-  const recebidoBuffer = Buffer.from(assinatura, "hex");
-  const esperadoBuffer = Buffer.from(esperada, "hex");
+  const recebido = Buffer.from(assinatura, "hex");
+  const esperado = Buffer.from(
+    assinaturaEsperada,
+    "hex"
+  );
 
   if (
-    recebidoBuffer.length !== esperadoBuffer.length ||
-    !crypto.timingSafeEqual(
-      recebidoBuffer,
-      esperadoBuffer
-    )
+    recebido.length !== esperado.length ||
+    !crypto.timingSafeEqual(recebido, esperado)
   ) {
-    throw new Error(
-      "Assinatura do estado OAuth inválida."
-    );
+    throw new Error("Assinatura OAuth inválida.");
   }
 
   let dados;
@@ -166,95 +202,184 @@ function validarEstado(estado) {
       Buffer.from(payload, "base64url").toString("utf8")
     );
   } catch {
-    throw new Error(
-      "Conteúdo do estado OAuth inválido."
-    );
+    throw new Error("Estado OAuth malformado.");
   }
 
   if (
+    !dados.nonce ||
     !dados.usuarioId ||
+    !dados.empresaId ||
     !dados.criadoEm ||
+    dados.tipo !== tipoEsperado ||
     Date.now() - dados.criadoEm > 10 * 60 * 1000 ||
     Date.now() < dados.criadoEm - 60 * 1000
   ) {
     throw new Error(
-      "Autorização expirada. Tente novamente."
+      "Autorização expirada ou incompatível."
     );
   }
+
+  const stateRef = db
+    .collection("meta_oauth_states")
+    .doc(dados.nonce);
+
+  const stateSnapshot = await stateRef.get();
+
+  if (!stateSnapshot.exists) {
+    throw new Error(
+      "Esta autorização já foi utilizada ou expirou."
+    );
+  }
+
+  const stateData = stateSnapshot.data();
+
+  if (
+    stateData.tipo !== tipoEsperado ||
+    stateData.usuarioId !== dados.usuarioId
+  ) {
+    throw new Error("Estado OAuth não corresponde à solicitação.");
+  }
+
+  // Consome o state: não pode ser usado novamente.
+  await stateRef.delete();
 
   return dados;
 }
 
-// ========================================
-// INICIAR AUTORIZAÇÃO META
-// ========================================
+// ======================================================
+// SALVAR CANAL E TOKEN
+// ======================================================
 
-function criarRotaAutorizacao(tipo) {
-  return [
-    autenticar,
+async function salvarIntegracao({
+  tipo,
+  id,
+  nome,
+  accessToken,
+  pageId = null,
+  instagramId = null,
+  usuarioId,
+  empresaId,
+}) {
+  if (!id || !accessToken || !usuarioId || !empresaId) {
+    throw new Error(
+      "Dados incompletos para salvar a integração."
+    );
+  }
 
-    (req, res) => {
-      try {
-        if (!META_APP_ID || !META_APP_SECRET) {
-          return res.status(500).json({
-            sucesso: false,
-            mensagem:
-              "Configure META_APP_ID e META_APP_SECRET nas variáveis do Render.",
-          });
-        }
+  const tokenRef = db
+    .collection("integracoes_meta_tokens")
+    .doc(`${tipo}_${id}`);
 
-        const redirectUri = obterRedirectUri(tipo);
-        const state = criarEstado(
-          tipo,
-          req.usuario.uid
-        );
+  const canalRef = db
+    .collection("atendimento_canais")
+    .doc(`${tipo}_${id}`);
 
-        const url = new URL(
-          `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
-        );
+  const batch = db.batch();
 
-        url.searchParams.set("client_id", META_APP_ID);
-        url.searchParams.set("redirect_uri", redirectUri);
-        url.searchParams.set("state", state);
-        url.searchParams.set("response_type", "code");
-        url.searchParams.set("scope", META_SCOPES);
-
-        return res.status(200).json({
-          sucesso: true,
-          urlAutorizacao: url.toString(),
-        });
-      } catch (error) {
-        console.error(
-          `[Meta ${tipo}] Falha ao iniciar OAuth:`,
-          error.message
-        );
-
-        return res.status(error.status || 500).json({
-          sucesso: false,
-          mensagem:
-            error.message ||
-            "Não foi possível iniciar a autorização Meta.",
-        });
-      }
+  // Token armazenado somente no backend.
+  batch.set(
+    tokenRef,
+    {
+      tipo,
+      id,
+      accessToken,
+      pageId,
+      instagramId,
+      conectadoPor: usuarioId,
+      empresaId,
+      atualizadoEm: Timestamp.now(),
     },
-  ];
+    { merge: true }
+  );
+
+  // Dados públicos do canal: nunca incluir token aqui.
+  batch.set(
+    canalRef,
+    {
+      tipo,
+      nome,
+      provider: "Meta",
+      status: "conectado",
+      ativo: true,
+      metaId: id,
+      pageId,
+      instagramId,
+      conectadoPor: usuarioId,
+      empresaId,
+      atualizadoEm: Timestamp.now(),
+    },
+    { merge: true }
+  );
+
+  await batch.commit();
 }
+
+// ======================================================
+// INSTAGRAM - LOGIN UNIFICADO
+// ======================================================
 
 router.get(
   "/instagram/autorizar",
-  ...criarRotaAutorizacao("instagram")
+  autenticar,
+  async (req, res) => {
+    try {
+      if (
+        !META_APP_ID ||
+        !META_APP_SECRET ||
+        !META_INSTAGRAM_CONFIG_ID
+      ) {
+        return res.status(500).json({
+          sucesso: false,
+          mensagem:
+            "Configure META_APP_ID, META_APP_SECRET e META_INSTAGRAM_CONFIG_ID no Render.",
+        });
+      }
+
+      const redirectUri = obterRedirectUri("instagram");
+
+      const state = await criarEstado(
+        "instagram",
+        req.usuario
+      );
+
+      const url = new URL(
+        `${GRAPH_URL}/dialog/oauth`
+      );
+
+      url.searchParams.set("client_id", META_APP_ID);
+      url.searchParams.set(
+        "config_id",
+        META_INSTAGRAM_CONFIG_ID
+      );
+      url.searchParams.set("redirect_uri", redirectUri);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("override_default_response_type", "true");
+      url.searchParams.set("state", state);
+
+      return res.status(200).json({
+        sucesso: true,
+        urlAutorizacao: url.toString(),
+      });
+    } catch (error) {
+      console.error(
+        "[Meta Instagram] Erro ao iniciar login:",
+        error.response?.data || error.message
+      );
+
+      return res.status(500).json({
+        sucesso: false,
+        mensagem:
+          "Não foi possível iniciar a conexão com o Instagram.",
+      });
+    }
+  }
 );
 
-router.get(
-  "/facebook/autorizar",
-  ...criarRotaAutorizacao("facebook")
-);
+// ======================================================
+// INSTAGRAM - TROCAR CODE POR TOKEN
+// ======================================================
 
-// ========================================
-// TROCAR CÓDIGO POR TOKEN
-// ========================================
-
-async function trocarCodigoPorToken(code, redirectUri) {
+async function trocarCodigoInstagram(code, redirectUri) {
   const response = await axios.get(
     `${GRAPH_URL}/oauth/access_token`,
     {
@@ -270,56 +395,25 @@ async function trocarCodigoPorToken(code, redirectUri) {
 
   if (!response.data?.access_token) {
     throw new Error(
-      "A Meta não retornou um token de acesso."
+      "A Meta não retornou o token do Instagram."
     );
   }
 
   return response.data.access_token;
 }
 
-// ========================================
-// TOKEN DE LONGA DURAÇÃO
-// ========================================
+// ======================================================
+// INSTAGRAM - DESCOBRIR CONTAS AUTORIZADAS
+// ======================================================
 
-async function obterTokenLongaDuracao(tokenCurto) {
-  try {
-    const response = await axios.get(
-      `${GRAPH_URL}/oauth/access_token`,
-      {
-        params: {
-          grant_type: "fb_exchange_token",
-          client_id: META_APP_ID,
-          client_secret: META_APP_SECRET,
-          fb_exchange_token: tokenCurto,
-        },
-        timeout: 20000,
-      }
-    );
-
-    return response.data?.access_token || tokenCurto;
-  } catch (error) {
-    console.warn(
-      "[Meta] Não foi possível obter token de longa duração:",
-      error.response?.data?.error?.message ||
-        error.message
-    );
-
-    return tokenCurto;
-  }
-}
-
-// ========================================
-// BUSCAR PÁGINAS E INSTAGRAMS
-// ========================================
-
-async function buscarPaginas(tokenUsuario) {
+async function buscarContasInstagram(accessToken) {
   const response = await axios.get(
-    `${GRAPH_URL}/me/accounts`,
+    `${GRAPH_URL}/me/assigned_instagram_accounts`,
     {
       params: {
-        fields:
-          "id,name,access_token,instagram_business_account{id,username}",
-        access_token: tokenUsuario,
+        fields: "id,username",
+        limit: 100,
+        access_token: accessToken,
       },
       timeout: 20000,
     }
@@ -328,201 +422,358 @@ async function buscarPaginas(tokenUsuario) {
   return response.data?.data || [];
 }
 
-// ========================================
-// SALVAR INTEGRAÇÃO
-// ========================================
-
-async function salvarIntegracao({
-  tipo,
-  id,
-  nome,
-  pageId,
-  pageAccessToken,
-  instagramId,
-  usuarioId,
-}) {
-  const tokenRef = db
-    .collection("integracoes_meta_tokens")
-    .doc(`${tipo}_${id}`);
-
-  const canalRef = db
-    .collection("atendimento_canais")
-    .doc(`${tipo}_${id}`);
-
-  const batch = db.batch();
-
-  // Token privado: nunca armazenar na coleção pública de canais.
-  batch.set(
-    tokenRef,
-    {
-      tipo,
-      id,
-      pageId: pageId || null,
-      accessToken: pageAccessToken,
-      instagramId: instagramId || null,
-      conectadoPor: usuarioId,
-      atualizadoEm: Timestamp.now(),
-    },
-    { merge: true }
-  );
-
-  batch.set(
-    canalRef,
-    {
-      tipo,
-      nome,
-      provider: "Meta",
-      status: "conectado",
-      ativo: true,
-      metaId: id,
-      pageId: pageId || null,
-      conectadoPor: usuarioId,
-      atualizadoEm: Timestamp.now(),
-    },
-    { merge: true }
-  );
-
-  await batch.commit();
-}
-
-// ========================================
-// CALLBACK OAUTH
-// ========================================
-
-async function processarCallback(tipo, req, res) {
-  try {
-    if (req.query.error) {
-      console.warn(
-        `[Meta ${tipo}] Autorização recusada:`,
-        req.query.error_description || req.query.error
-      );
-
-      return res.redirect(
-        `${FRONTEND_URL}/whatsapp/numeros?meta=${tipo}_erro`
-      );
-    }
-
-    const code = req.query.code;
-    const state = req.query.state;
-
-    if (!code || !state) {
-      throw new Error(
-        "Código ou estado de autorização ausente."
-      );
-    }
-
-    const stateData = validarEstado(state);
-
-    if (stateData.tipo !== tipo) {
-      throw new Error(
-        "Tipo de autorização incompatível."
-      );
-    }
-
-    const redirectUri = obterRedirectUri(tipo);
-
-    const shortToken = await trocarCodigoPorToken(
-      code,
-      redirectUri
-    );
-
-    const userToken =
-      await obterTokenLongaDuracao(shortToken);
-
-    const pages = await buscarPaginas(userToken);
-
-    if (!pages.length) {
-      throw new Error(
-        "Nenhuma Página do Facebook foi encontrada. Verifique se o usuário possui acesso a uma Página."
-      );
-    }
-
-    let saved = 0;
-
-    for (const page of pages) {
-      if (!page.id || !page.access_token) {
-        continue;
-      }
-
-      if (tipo === "facebook") {
-        await salvarIntegracao({
-          tipo: "facebook",
-          id: page.id,
-          nome: page.name || "Página do Facebook",
-          pageId: page.id,
-          pageAccessToken: page.access_token,
-          usuarioId: stateData.usuarioId,
-        });
-
-        saved += 1;
-      }
-
-      const instagram = page.instagram_business_account;
-
-      if (tipo === "instagram" && instagram?.id) {
-        await salvarIntegracao({
-          tipo: "instagram",
-          id: instagram.id,
-          nome:
-            instagram.username ||
-            "Instagram profissional",
-          pageId: page.id,
-          pageAccessToken: page.access_token,
-          instagramId: instagram.id,
-          usuarioId: stateData.usuarioId,
-        });
-
-        saved += 1;
-      }
-    }
-
-    if (!saved) {
-      throw new Error(
-        tipo === "instagram"
-          ? "Nenhuma conta profissional do Instagram vinculada às Páginas retornadas pela Meta foi encontrada."
-          : "Não foi possível salvar nenhuma Página do Facebook."
-      );
-    }
-
-    return res.redirect(
-      `${FRONTEND_URL}/whatsapp/numeros?meta=${tipo}_conectado`
-    );
-  } catch (error) {
-    console.error(
-      `[Meta ${tipo}] Erro no callback:`,
-      error.response?.data?.error || error.message
-    );
-
-    return res.redirect(
-      `${FRONTEND_URL}/whatsapp/numeros?meta=${tipo}_erro`
-    );
-  }
-}
+// ======================================================
+// INSTAGRAM - CALLBACK
+// ======================================================
 
 router.get(
   "/instagram/callback",
-  (req, res) =>
-    processarCallback("instagram", req, res)
+  async (req, res) => {
+    try {
+      if (req.query.error) {
+        console.warn(
+          "[Meta Instagram] Login recusado:",
+          req.query.error_description || req.query.error
+        );
+
+        return res.redirect(
+          `${FRONTEND_URL}/whatsapp/numeros?meta=instagram_erro`
+        );
+      }
+
+      const { code, state } = req.query;
+
+      if (!code || !state) {
+        throw new Error(
+          "Código ou state não recebido da Meta."
+        );
+      }
+
+      const dados = await validarEConsumirEstado(
+        state,
+        "instagram"
+      );
+
+      const redirectUri = obterRedirectUri("instagram");
+
+      const accessToken = await trocarCodigoInstagram(
+        code,
+        redirectUri
+      );
+
+      const contas = await buscarContasInstagram(
+        accessToken
+      );
+
+      if (!contas.length) {
+        throw new Error(
+          "Nenhuma conta Instagram foi disponibilizada. Confira os ativos e as permissões da configuração de Login Unificado."
+        );
+      }
+
+      let salvas = 0;
+
+      for (const conta of contas) {
+        if (!conta.id) continue;
+
+        await salvarIntegracao({
+          tipo: "instagram",
+          id: conta.id,
+          nome: conta.username
+            ? `@${conta.username}`
+            : "Instagram profissional",
+          accessToken,
+          instagramId: conta.id,
+          usuarioId: dados.usuarioId,
+          empresaId: dados.empresaId,
+        });
+
+        salvas++;
+      }
+
+      if (!salvas) {
+        throw new Error(
+          "Não foi possível identificar a conta Instagram autorizada."
+        );
+      }
+
+      return res.redirect(
+        `${FRONTEND_URL}/whatsapp/numeros?meta=instagram_conectado`
+      );
+    } catch (error) {
+      console.error(
+        "[Meta Instagram] Erro no callback:",
+        error.response?.data || error.message
+      );
+
+      return res.redirect(
+        `${FRONTEND_URL}/whatsapp/numeros?meta=instagram_erro`
+      );
+    }
+  }
 );
+
+// ======================================================
+// FACEBOOK - INICIAR LOGIN DO MESSENGER
+// ======================================================
+
+router.get(
+  "/facebook/autorizar",
+  autenticar,
+  async (req, res) => {
+    try {
+      if (!META_APP_ID || !META_APP_SECRET) {
+        return res.status(500).json({
+          sucesso: false,
+          mensagem:
+            "Configure META_APP_ID e META_APP_SECRET no Render.",
+        });
+      }
+
+      const redirectUri = obterRedirectUri("facebook");
+
+      const state = await criarEstado(
+        "facebook",
+        req.usuario
+      );
+
+      const url = new URL(
+        `${GRAPH_URL}/dialog/oauth`
+      );
+
+      url.searchParams.set("client_id", META_APP_ID);
+      url.searchParams.set("redirect_uri", redirectUri);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("scope", FACEBOOK_SCOPES);
+      url.searchParams.set("state", state);
+
+      return res.status(200).json({
+        sucesso: true,
+        urlAutorizacao: url.toString(),
+      });
+    } catch (error) {
+      console.error(
+        "[Meta Facebook] Erro ao iniciar login:",
+        error.response?.data || error.message
+      );
+
+      return res.status(500).json({
+        sucesso: false,
+        mensagem:
+          "Não foi possível iniciar a conexão com o Facebook.",
+      });
+    }
+  }
+);
+
+// ======================================================
+// FACEBOOK - TROCAR CODE POR TOKEN
+// ======================================================
+
+async function trocarCodigoFacebook(code, redirectUri) {
+  const response = await axios.get(
+    `${GRAPH_URL}/oauth/access_token`,
+    {
+      params: {
+        client_id: META_APP_ID,
+        client_secret: META_APP_SECRET,
+        redirect_uri: redirectUri,
+        code,
+      },
+      timeout: 20000,
+    }
+  );
+
+  if (!response.data?.access_token) {
+    throw new Error(
+      "A Meta não retornou o token do Facebook."
+    );
+  }
+
+  return response.data.access_token;
+}
+
+// ======================================================
+// FACEBOOK - TOKEN DE LONGA DURAÇÃO
+// ======================================================
+
+async function obterTokenLongaDuracaoFacebook(tokenCurto) {
+  const response = await axios.get(
+    `${GRAPH_URL}/oauth/access_token`,
+    {
+      params: {
+        grant_type: "fb_exchange_token",
+        client_id: META_APP_ID,
+        client_secret: META_APP_SECRET,
+        fb_exchange_token: tokenCurto,
+      },
+      timeout: 20000,
+    }
+  );
+
+  return response.data?.access_token || tokenCurto;
+}
+
+// ======================================================
+// FACEBOOK - BUSCAR PÁGINAS
+// ======================================================
+
+async function buscarPaginasFacebook(accessToken) {
+  const response = await axios.get(
+    `${GRAPH_URL}/me/accounts`,
+    {
+      params: {
+        fields: "id,name,access_token",
+        limit: 100,
+        access_token: accessToken,
+      },
+      timeout: 20000,
+    }
+  );
+
+  return response.data?.data || [];
+}
+
+// ======================================================
+// FACEBOOK - INSCREVER PÁGINA NOS WEBHOOKS
+// ======================================================
+
+async function inscreverPaginaWebhook(pageId, pageToken) {
+  try {
+    await axios.post(
+      `${GRAPH_URL}/${pageId}/subscribed_apps`,
+      null,
+      {
+        params: {
+          subscribed_fields: "messages,messaging_postbacks",
+          access_token: pageToken,
+        },
+        timeout: 20000,
+      }
+    );
+
+    return true;
+  } catch (error) {
+    console.error(
+      `[Meta Facebook] Falha ao inscrever Página ${pageId} nos Webhooks:`,
+      error.response?.data || error.message
+    );
+
+    return false;
+  }
+}
+
+// ======================================================
+// FACEBOOK - CALLBACK
+// ======================================================
 
 router.get(
   "/facebook/callback",
-  (req, res) =>
-    processarCallback("facebook", req, res)
+  async (req, res) => {
+    try {
+      if (req.query.error) {
+        console.warn(
+          "[Meta Facebook] Login recusado:",
+          req.query.error_description || req.query.error
+        );
+
+        return res.redirect(
+          `${FRONTEND_URL}/whatsapp/numeros?meta=facebook_erro`
+        );
+      }
+
+      const { code, state } = req.query;
+
+      if (!code || !state) {
+        throw new Error(
+          "Código ou state não recebido da Meta."
+        );
+      }
+
+      const dados = await validarEConsumirEstado(
+        state,
+        "facebook"
+      );
+
+      const redirectUri = obterRedirectUri("facebook");
+
+      const tokenCurto = await trocarCodigoFacebook(
+        code,
+        redirectUri
+      );
+
+      const tokenUsuario =
+        await obterTokenLongaDuracaoFacebook(tokenCurto);
+
+      const paginas = await buscarPaginasFacebook(
+        tokenUsuario
+      );
+
+      if (!paginas.length) {
+        throw new Error(
+          "Nenhuma Página foi encontrada. Verifique se a conta possui acesso a uma Página."
+        );
+      }
+
+      let salvas = 0;
+
+      for (const pagina of paginas) {
+        if (!pagina.id || !pagina.access_token) {
+          continue;
+        }
+
+        await salvarIntegracao({
+          tipo: "facebook",
+          id: pagina.id,
+          nome: pagina.name || "Página do Facebook",
+          accessToken: pagina.access_token,
+          pageId: pagina.id,
+          usuarioId: dados.usuarioId,
+          empresaId: dados.empresaId,
+        });
+
+        await inscreverPaginaWebhook(
+          pagina.id,
+          pagina.access_token
+        );
+
+        salvas++;
+      }
+
+      if (!salvas) {
+        throw new Error(
+          "Não foi possível salvar nenhuma Página do Facebook."
+        );
+      }
+
+      return res.redirect(
+        `${FRONTEND_URL}/whatsapp/numeros?meta=facebook_conectado`
+      );
+    } catch (error) {
+      console.error(
+        "[Meta Facebook] Erro no callback:",
+        error.response?.data || error.message
+      );
+
+      return res.redirect(
+        `${FRONTEND_URL}/whatsapp/numeros?meta=facebook_erro`
+      );
+    }
+  }
 );
 
-// ========================================
-// DESCONECTAR INSTAGRAM E FACEBOOK
-// ========================================
+// ======================================================
+// DESCONECTAR INSTAGRAM OU FACEBOOK
+// ======================================================
 
 async function desconectarMeta(tipo, req, res) {
   try {
     const id = String(req.params.id || "").trim();
 
-    if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
       return res.status(400).json({
         sucesso: false,
-        mensagem: "Identificador de conta inválido.",
+        mensagem: "Identificador inválido.",
       });
     }
 
@@ -544,10 +795,23 @@ async function desconectarMeta(tipo, req, res) {
     }
 
     const canal = snapshot.data() || {};
+    const empresaId = obterEmpresaId(req.usuario);
 
     const podeAdministrar =
       req.usuario.admin === true ||
       req.usuario.gestor === true;
+
+    if (
+      canal.empresaId &&
+      canal.empresaId !== empresaId &&
+      !podeAdministrar
+    ) {
+      return res.status(403).json({
+        sucesso: false,
+        mensagem:
+          "Esta conta pertence a outra empresa.",
+      });
+    }
 
     if (
       canal.conectadoPor &&
@@ -581,7 +845,7 @@ async function desconectarMeta(tipo, req, res) {
     return res.status(200).json({
       sucesso: true,
       mensagem:
-        "Vínculo removido do sistema. Para revogar totalmente o acesso, remova também o aplicativo nas configurações da conta Meta.",
+        "Conexão removida do Gestão Doutor Saúde. Para revogar completamente, remova também o aplicativo nas configurações da Meta.",
     });
   } catch (error) {
     console.error(
@@ -591,8 +855,7 @@ async function desconectarMeta(tipo, req, res) {
 
     return res.status(500).json({
       sucesso: false,
-      mensagem:
-        "Não foi possível desconectar a conta.",
+      mensagem: "Não foi possível desconectar a conta.",
     });
   }
 }
@@ -610,5 +873,9 @@ router.delete(
   (req, res) =>
     desconectarMeta("facebook", req, res)
 );
+
+// ======================================================
+// EXPORTAÇÃO
+// ======================================================
 
 module.exports = router;
