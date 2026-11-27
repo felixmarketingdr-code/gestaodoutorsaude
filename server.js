@@ -15,6 +15,9 @@ const webhookRoutes = require("./src/routes/webhookRoutes");
 const usuariosRoutes = require("./src/routes/usuariosRoutes");
 const perfisRoutes = require("./src/routes/perfisRoutes");
 
+// NOVA ROTA: WEBHOOK DO WHATSAPP
+const whatsappWebhookRoutes = require("./src/routes/whatsappWebhookRoutes");
+
 const app = express();
 
 const PORT = Number(process.env.PORT || 3001);
@@ -139,7 +142,14 @@ app.use(
 // LEITURA DO CORPO DAS REQUISIÇÕES
 // ========================================
 
-app.use(express.json({ limit: "1mb" }));
+// Mantém o JSON normal e guarda os bytes originais para
+// validar a assinatura X-Hub-Signature-256 enviada pela Meta.
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  },
+}));
 
 // ========================================
 // ROTAS DO SISTEMA
@@ -156,6 +166,10 @@ app.use("/api/usuarios", usuariosRoutes);
 
 // Gerenciamento de perfis e permissões
 app.use("/api/perfis", perfisRoutes);
+
+// NOVA ROTA: WEBHOOK WHATSAPP CLOUD API
+// URL: https://SEU_BACKEND/api/webhooks/whatsapp
+app.use("/api/webhooks/whatsapp", whatsappWebhookRoutes);
 
 // ========================================
 // VERIFICAÇÃO DE FUNCIONAMENTO
@@ -220,6 +234,7 @@ app.listen(PORT, () => {
   console.log("Checkout exames: /api/checkout/exames");
   console.log("Checkout consultas: /api/checkout/consultas");
   console.log("Webhook: /api/webhooks/pagarme");
+  console.log("Webhook WhatsApp: /api/webhooks/whatsapp");
   console.log("Usuários: /api/usuarios");
   console.log("Perfis: /api/perfis");
   console.log("------------------------------------");
