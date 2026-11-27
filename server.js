@@ -15,14 +15,12 @@ const webhookRoutes = require("./src/routes/webhookRoutes");
 const usuariosRoutes = require("./src/routes/usuariosRoutes");
 const perfisRoutes = require("./src/routes/perfisRoutes");
 
-// WEBHOOK WHATSAPP
+// WhatsApp
 const whatsappWebhookRoutes = require("./src/routes/whatsappWebhookRoutes");
-
-// TESTE DE ENVIO WHATSAPP
 const whatsappTesteRoutes = require("./src/routes/whatsappTesteRoutes");
+const whatsappRoutes = require("./src/routes/whatsappRoutes");
 
 const app = express();
-
 const PORT = Number(process.env.PORT || 3001);
 
 // ========================================
@@ -71,6 +69,7 @@ console.log("------------------------------------");
 
 const corsOptions = {
   origin: (origin, callback) => {
+    // Permite chamadas sem Origin, como webhooks servidor-servidor.
     if (!origin) {
       return callback(null, true);
     }
@@ -137,14 +136,18 @@ app.use(
 
 // ========================================
 // LEITURA DO CORPO DAS REQUISIÇÕES
+// IMPORTANTE PARA VALIDAR A ASSINATURA
+// DO WEBHOOK DA META
 // ========================================
 
-app.use(express.json({
-  limit: "1mb",
-  verify: (req, res, buffer) => {
-    req.rawBody = Buffer.from(buffer);
-  },
-}));
+app.use(
+  express.json({
+    limit: "1mb",
+    verify: (req, res, buffer) => {
+      req.rawBody = Buffer.from(buffer);
+    },
+  })
+);
 
 // ========================================
 // ROTAS DO SISTEMA
@@ -166,13 +169,19 @@ app.use("/api/perfis", perfisRoutes);
 // WHATSAPP CLOUD API
 // ========================================
 
-// Recebimento de eventos da Meta
+// Recebimento de mensagens e eventos da Meta
 app.use(
   "/api/webhooks/whatsapp",
   whatsappWebhookRoutes
 );
 
-// Teste de envio de mensagem WhatsApp
+// Envio de mensagens pela API oficial
+app.use(
+  "/api/whatsapp",
+  whatsappRoutes
+);
+
+// Rota de teste de envio existente
 app.use(
   "/api/whatsapp",
   whatsappTesteRoutes
@@ -183,7 +192,7 @@ app.use(
 // ========================================
 
 app.get("/api/health", (req, res) => {
-  res.status(200).json({
+  return res.status(200).json({
     sucesso: true,
     mensagem: "Backend Gestão Doutor Saúde Familiar funcionando.",
     ambiente: process.env.NODE_ENV || "development",
@@ -196,7 +205,7 @@ app.get("/api/health", (req, res) => {
 // ========================================
 
 app.use((req, res) => {
-  res.status(404).json({
+  return res.status(404).json({
     sucesso: false,
     mensagem: "Rota não encontrada.",
     caminho: req.originalUrl,
@@ -217,7 +226,7 @@ app.use((error, req, res, next) => {
 
   const status = error.status || 500;
 
-  res.status(status).json({
+  return res.status(status).json({
     sucesso: false,
     mensagem:
       status < 500
@@ -242,6 +251,7 @@ app.listen(PORT, () => {
   console.log("Checkout: /api/checkout");
   console.log("Webhook Pagar.me: /api/webhooks/pagarme");
   console.log("Webhook WhatsApp: /api/webhooks/whatsapp");
+  console.log("Enviar WhatsApp: /api/whatsapp/enviar");
   console.log("Teste WhatsApp: /api/whatsapp/teste");
   console.log("Usuários: /api/usuarios");
   console.log("Perfis: /api/perfis");
