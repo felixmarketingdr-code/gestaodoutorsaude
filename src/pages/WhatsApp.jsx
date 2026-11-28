@@ -4,8 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   collection,
   onSnapshot,
-  orderBy,
-  query,
   doc,
   updateDoc,
   serverTimestamp,
@@ -133,6 +131,9 @@ function identificarCanalConversa(conversa) {
     conversa?.plataforma,
     conversa?.origem,
     conversa?.provedor,
+    conversa?.tipo,
+    conversa?.provider,
+    conversa?.platform,
   ];
 
   for (const campo of campos) {
@@ -142,11 +143,11 @@ function identificarCanalConversa(conversa) {
 
   // Compatibilidade com conversas Meta que possuem os IDs da conta,
   // mesmo quando um registro antigo não tem o campo "canal".
-  if (conversa?.instagramId || conversa?.instagramAccountId) {
+  if (conversa?.instagramId || conversa?.instagramAccountId || conversa?.instagramUserId) {
     return "instagram";
   }
 
-  if (conversa?.pageId || conversa?.facebookPageId) {
+  if (conversa?.pageId || conversa?.facebookPageId || conversa?.messengerPageId) {
     return "facebook";
   }
 
@@ -162,8 +163,11 @@ function identificarCanalConversa(conversa) {
   // Compatibilidade com registros antigos do WhatsApp.
   if (
     conversa?.telefone ||
+    conversa?.phone ||
+    conversa?.waId ||
     conversa?.phoneNumberId ||
-    conversa?.numeroConectadoId
+    conversa?.numeroConectadoId ||
+    conversa?.remoteJid
   ) {
     return "whatsapp";
   }
@@ -236,6 +240,8 @@ function iconeCanal(canal) {
 function textoMensagem(msg) {
   if (msg.texto) return msg.texto;
   if (msg.conteudo) return msg.conteudo;
+  if (msg.body) return msg.body;
+  if (msg.message) return typeof msg.message === "string" ? msg.message : (msg.message?.text || msg.message?.body || "Mensagem recebida");
 
   switch (msg.tipo) {
     case "image":
@@ -328,18 +334,23 @@ export default function WhatsApp({ usuario, onNavigate }) {
 
     setCarregando(true);
 
-    const conversasRef = query(
-      collection(db, "atendimento_conversas"),
-      orderBy("atualizadoEm", "desc")
-    );
+    // Não usar orderBy no servidor: documentos antigos sem atualizadoEm
+    // também precisam aparecer. A ordenação é feita no cliente abaixo.
+    const conversasRef = collection(db, "atendimento_conversas");
 
     const cancelar = onSnapshot(
       conversasRef,
       (snapshot) => {
         const lista = snapshot.docs.map((documento) => ({
-          id: documento.id,
           ...documento.data(),
+          id: documento.id,
         }));
+
+        lista.sort((a, b) => {
+          const dataA = converterData(a.atualizadoEm || a.ultimaMensagemEm || a.criadoEm)?.getTime() || 0;
+          const dataB = converterData(b.atualizadoEm || b.ultimaMensagemEm || b.criadoEm)?.getTime() || 0;
+          return dataB - dataA;
+        });
 
         setConversas(lista);
 
@@ -382,23 +393,27 @@ export default function WhatsApp({ usuario, onNavigate }) {
     setMensagens([]);
     setCarregandoMensagens(true);
 
-    const mensagensRef = query(
-      collection(
-        db,
-        "atendimento_conversas",
-        conversaAtiva.id,
-        "mensagens"
-      ),
-      orderBy("criadoEm", "asc")
+    // Buscar todas as mensagens, inclusive registros legados sem criadoEm.
+    const mensagensRef = collection(
+      db,
+      "atendimento_conversas",
+      conversaAtiva.id,
+      "mensagens"
     );
 
     const cancelar = onSnapshot(
       mensagensRef,
       (snapshot) => {
         const lista = snapshot.docs.map((documento) => ({
-          id: documento.id,
           ...documento.data(),
+          id: documento.id,
         }));
+
+        lista.sort((a, b) => {
+          const dataA = converterData(a.criadoEm || a.timestamp || a.data)?.getTime() || 0;
+          const dataB = converterData(b.criadoEm || b.timestamp || b.data)?.getTime() || 0;
+          return dataA - dataB;
+        });
 
         setMensagens(lista);
         setCarregandoMensagens(false);
@@ -439,6 +454,8 @@ export default function WhatsApp({ usuario, onNavigate }) {
         item.contatoNome,
         item.nome,
         item.telefone,
+        item.phone,
+        item.waId,
         item.username,
         item.instagramUsername,
         item.contatoId,
@@ -590,7 +607,7 @@ async function enviarResposta(event) {
 
   if (
     canalAtual === "whatsapp" &&
-    !conversaAtiva.telefone
+    !(conversaAtiva.telefone || conversaAtiva.phone || conversaAtiva.waId)
   ) {
     setErro(
       "Esta conversa não possui telefone cadastrado."
@@ -888,7 +905,7 @@ async function enviarResposta(event) {
                   >
                     <div style={itemConversaTopo}>
                       <strong>
-                        {item.contatoNome || item.instagramUsername || item.username || item.telefone || item.contatoId || "Contato"}
+                        {item.contatoNome || item.nome || item.instagramUsername || item.username || item.telefone || item.phone || item.waId || item.contatoId || "Contato"}
                       </strong>
 
                       {iconeCanal(identificarCanalConversa(item))}
@@ -948,12 +965,14 @@ async function enviarResposta(event) {
                       conversaAtiva.instagramUsername ||
                       conversaAtiva.username ||
                       conversaAtiva.telefone ||
+                      conversaAtiva.phone ||
+                      conversaAtiva.waId ||
                       conversaAtiva.contatoId ||
                       "Contato"}
                   </strong>
 
                   <div style={informacaoContato}>
-                    {conversaAtiva.telefone || conversaAtiva.contatoId || "Sem identificador"} ·{" "}
+                    {conversaAtiva.telefone || conversaAtiva.phone || conversaAtiva.waId || conversaAtiva.contatoId || "Sem identificador"} ·{" "}
                     {{
                       instagram: "Direct do Instagram",
                       facebook: "Messenger do Facebook",

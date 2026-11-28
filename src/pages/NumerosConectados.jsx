@@ -70,7 +70,9 @@ function identificarTipoCanal(canal) {
     normalizarTipoCanal(canal?.canal) ||
     normalizarTipoCanal(canal?.provider) ||
     normalizarTipoCanal(canal?.provedor) ||
-    (canal?.sessaoId || canal?.telefone ? "whatsapp" : "")
+    normalizarTipoCanal(canal?.plataforma) ||
+    normalizarTipoCanal(canal?.tipoCanal) ||
+    (canal?.sessaoId || canal?.telefone || canal?.phoneNumberId || canal?.whatsappBusinessAccountId ? "whatsapp" : "")
   );
 }
 
@@ -78,17 +80,39 @@ function identificarTipoCanal(canal) {
 // O documento permanece no Firestore para permitir reconexão no mesmo ID.
 // O histórico de conversas e mensagens nunca é apagado por esta tela.
 function canalEstaDesconectado(canal) {
-  return (
-    String(canal?.status || "").toLowerCase() === "desconectado" ||
-    canal?.ativo === false
-  );
+  return statusNormalizado(canal) === "desconectado";
+}
+
+function statusNormalizado(canal) {
+  const valores = [
+    canal?.status,
+    canal?.connectionStatus,
+    canal?.conexaoStatus,
+    canal?.state,
+    canal?.estado,
+  ].map((valor) => String(valor || "").trim().toLowerCase());
+
+  if (canal?.ativo === false || canal?.connected === false || canal?.conectado === false) {
+    return "desconectado";
+  }
+  if (valores.some((valor) => ["desconectado", "disconnected", "close", "closed", "offline", "logout", "logged_out"].includes(valor))) {
+    return "desconectado";
+  }
+  if (valores.some((valor) => ["erro", "error", "failed", "failure"].includes(valor))) {
+    return "erro";
+  }
+  if (
+    canal?.connected === true ||
+    canal?.conectado === true ||
+    valores.some((valor) => ["conectado", "connected", "open", "ready", "authenticated", "online", "ativo", "active"].includes(valor))
+  ) {
+    return "conectado";
+  }
+  return "pendente";
 }
 
 function canalEstaConectado(canal) {
-  return (
-    String(canal?.status || "").toLowerCase() === "conectado" &&
-    canal?.ativo !== false
-  );
+  return statusNormalizado(canal) === "conectado";
 }
 
 export default function NumerosConectados({ usuario, onNavigate }) {
@@ -578,18 +602,20 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
                 <span
                   style={
-                    canal.status === "conectado" && canal.ativo !== false
+                    statusNormalizado(canal) === "conectado"
                       ? statusConectado
-                      : canal.status === "desconectado" || canal.ativo === false
+                      : statusNormalizado(canal) === "desconectado"
                         ? statusDesconectado
-                        : statusPendente
+                        : statusNormalizado(canal) === "erro"
+                          ? statusErro
+                          : statusPendente
                   }
                 >
-                  {canal.status === "conectado" && canal.ativo !== false
+                  {statusNormalizado(canal) === "conectado"
                     ? "Conectado"
-                    : canal.status === "desconectado" || canal.ativo === false
+                    : statusNormalizado(canal) === "desconectado"
                       ? "Desconectado"
-                      : canal.status === "erro"
+                      : statusNormalizado(canal) === "erro"
                         ? "Erro"
                         : "Pendente"}
                 </span>
@@ -1198,6 +1224,15 @@ const qrImagem = {
 };
 
 
+
+const statusErro = {
+  background: "#fee2e2",
+  color: "#991b1b",
+  borderRadius: 20,
+  padding: "5px 10px",
+  fontSize: 12,
+  fontWeight: 600,
+};
 
 const statusDesconectado = {
   background: "#f1f5f9",
