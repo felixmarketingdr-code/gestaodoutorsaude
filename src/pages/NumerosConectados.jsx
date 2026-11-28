@@ -22,7 +22,6 @@ import {
   ExternalLink,
   Building2,
   Power,
-  LoaderCircle as LoadingIcon,
 } from "lucide-react";
 
 import { db } from "../config/firebase";
@@ -127,6 +126,35 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
     return () => cancelar();
   }, [usuario?.uid]);
+
+  // Exibe o resultado do retorno da Meta e remove apenas o parâmetro da URL.
+  // Não apaga tokens, canais, conversas ou mensagens.
+  useEffect(() => {
+    const parametros = new URLSearchParams(window.location.search);
+    const resultado = parametros.get("meta");
+
+    const mensagens = {
+      instagram_conectado: "Instagram autorizado. Confira o status do canal abaixo.",
+      instagram_erro: "A Meta não concluiu a conexão do Instagram. Tente autorizar novamente.",
+      facebook_conectado: "Página do Facebook autorizada. Confira o status do canal abaixo.",
+      facebook_erro: "A Meta não concluiu a conexão do Facebook. Tente autorizar novamente.",
+    };
+
+    if (resultado && mensagens[resultado]) {
+      if (resultado.endsWith("_conectado")) {
+        setSucesso(mensagens[resultado]);
+        setErro("");
+      } else {
+        setErro(mensagens[resultado]);
+        setSucesso("");
+      }
+
+      parametros.delete("meta");
+      const novaQuery = parametros.toString();
+      const novaUrl = `${window.location.pathname}${novaQuery ? `?${novaQuery}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, document.title, novaUrl);
+    }
+  }, []);
 
   function abrirModal(tipo) {
     setTipoNovo(tipo);
@@ -258,7 +286,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
     const nomeCanal = canal.nome || canal.telefone || "esta conta";
     const confirmar = window.confirm(
-      `Deseja desconectar ${nomeCanal}?`
+      `Deseja desconectar ${nomeCanal}? Os dados de conexão serão encerrados. O histórico de conversas e mensagens será preservado.`
     );
     if (!confirmar) return;
 
@@ -556,29 +584,25 @@ export default function NumerosConectados({ usuario, onNavigate }) {
                 {nomeDepartamento(canal.departamento)}
               </div>
 
-              {(ehWhatsAppQr || tipoCanal === "instagram" || tipoCanal === "facebook") && (
-                <div style={acoesCanal}>
-                  <button
-                    type="button"
-                    style={botaoDesconectar}
-                    onClick={() => desconectarCanal(canal)}
-                    disabled={desconectandoId === canal.id}
-                  >
-                    {desconectandoId === canal.id ? (
-                      <LoadingIcon size={15} />
-                    ) : (
-                      <Power size={15} />
-                    )}
-                    {desconectandoId === canal.id
-                      ? "Desconectando..."
-                      : tipoCanal === "whatsapp"
-                        ? canal.status === "conectado" && canal.ativo !== false
-                          ? "Desconectar"
-                          : "Encerrar sessão"
-                        : "Desconectar conta"}
-                  </button>
-                </div>
-              )}
+              {(ehWhatsAppQr || tipoCanal === "instagram" || tipoCanal === "facebook") &&
+                canal.status !== "desconectado" &&
+                canal.ativo !== false && (
+                  <div style={acoesCanal}>
+                    <button
+                      type="button"
+                      style={botaoDesconectar}
+                      onClick={() => desconectarCanal(canal)}
+                      disabled={desconectandoId === canal.id}
+                    >
+                      {desconectandoId === canal.id ? (
+                        <LoaderCircle size={15} />
+                      ) : (
+                        <Power size={15} />
+                      )}
+                      {desconectandoId === canal.id ? "Desconectando..." : "Desconectar"}
+                    </button>
+                  </div>
+                )}
 
               {canal.observacao && (
                 <p style={observacao}>{canal.observacao}</p>
