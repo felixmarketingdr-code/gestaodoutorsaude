@@ -35,6 +35,8 @@ import {
   Inbox,
   ArrowRightLeft,
   X,
+  Check,
+  CheckCheck,
 } from "lucide-react";
 
 import { db } from "../config/firebase";
@@ -136,6 +138,25 @@ function identificarCanalConversa(conversa) {
   for (const campo of campos) {
     const canalIdentificado = normalizarCanal(campo);
     if (canalIdentificado) return canalIdentificado;
+  }
+
+  // Compatibilidade com conversas Meta que possuem os IDs da conta,
+  // mesmo quando um registro antigo não tem o campo "canal".
+  if (conversa?.instagramId || conversa?.instagramAccountId) {
+    return "instagram";
+  }
+
+  if (conversa?.pageId || conversa?.facebookPageId) {
+    return "facebook";
+  }
+
+  // Alguns registros guardam o canal apenas no ID do token Meta.
+  const tokenId = String(conversa?.metaTokenId || "").toLowerCase();
+  if (tokenId.startsWith("instagram_") || tokenId.startsWith("ig_")) {
+    return "instagram";
+  }
+  if (tokenId.startsWith("facebook_") || tokenId.startsWith("messenger_")) {
+    return "facebook";
   }
 
   // Compatibilidade com registros antigos do WhatsApp.
@@ -416,9 +437,12 @@ export default function WhatsApp({ usuario, onNavigate }) {
 
       const texto = [
         item.contatoNome,
+        item.nome,
         item.telefone,
         item.username,
         item.instagramUsername,
+        item.contatoId,
+        item.metaContaId,
         item.ultimaMensagem,
       ]
         .filter(Boolean)
@@ -930,7 +954,11 @@ async function enviarResposta(event) {
 
                   <div style={informacaoContato}>
                     {conversaAtiva.telefone || conversaAtiva.contatoId || "Sem identificador"} ·{" "}
-                    {identificarCanalConversa(conversaAtiva) || "Canal"}
+                    {{
+                      instagram: "Direct do Instagram",
+                      facebook: "Messenger do Facebook",
+                      whatsapp: "WhatsApp",
+                    }[identificarCanalConversa(conversaAtiva)] || "Canal"}
                     {" · "}
                     {nomeDepartamento(conversaAtiva.departamento)}
                   </div>
@@ -1053,8 +1081,26 @@ async function enviarResposta(event) {
                             {textoMensagem(msg)}
                           </div>
 
-                          <div style={horaMensagem}>
-                            {dataHora(msg.criadoEm)}
+                          <div style={{ ...horaMensagem, display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 5 }}>
+                            <span>{dataHora(msg.criadoEm)}</span>
+                            {enviada && (
+                              <span
+                                title={{
+                                  read: "Lida",
+                                  delivered: "Entregue",
+                                  sent: "Enviada",
+                                  enviada: "Enviada",
+                                  failed: "Falha no envio",
+                                }[String(msg.status || "").toLowerCase()] || "Enviada"}
+                                style={{ display: "inline-flex", color: String(msg.status || "").toLowerCase() === "read" ? "#2563eb" : "#64748b" }}
+                              >
+                                {["read", "lida"].includes(String(msg.status || "").toLowerCase())
+                                  ? <CheckCheck size={15} />
+                                  : ["delivered", "entregue"].includes(String(msg.status || "").toLowerCase())
+                                    ? <CheckCheck size={15} />
+                                    : <Check size={15} />}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>

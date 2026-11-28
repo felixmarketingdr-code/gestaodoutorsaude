@@ -74,6 +74,23 @@ function identificarTipoCanal(canal) {
   );
 }
 
+// Canais desconectados não aparecem na lista de conexões ativas.
+// O documento permanece no Firestore para permitir reconexão no mesmo ID.
+// O histórico de conversas e mensagens nunca é apagado por esta tela.
+function canalEstaDesconectado(canal) {
+  return (
+    String(canal?.status || "").toLowerCase() === "desconectado" ||
+    canal?.ativo === false
+  );
+}
+
+function canalEstaConectado(canal) {
+  return (
+    String(canal?.status || "").toLowerCase() === "conectado" &&
+    canal?.ativo !== false
+  );
+}
+
 export default function NumerosConectados({ usuario, onNavigate }) {
   const [canais, setCanais] = useState([]);
   const [carregando, setCarregando] = useState(true);
@@ -134,9 +151,9 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     const resultado = parametros.get("meta");
 
     const mensagens = {
-      instagram_conectado: "Instagram autorizado. Confira o status do canal abaixo.",
+      instagram_conectado: "Direct do Instagram autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
       instagram_erro: "A Meta não concluiu a conexão do Instagram. Tente autorizar novamente.",
-      facebook_conectado: "Página do Facebook autorizada. Confira o status do canal abaixo.",
+      facebook_conectado: "Messenger da Página do Facebook autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
       facebook_erro: "A Meta não concluiu a conexão do Facebook. Tente autorizar novamente.",
     };
 
@@ -286,7 +303,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
     const nomeCanal = canal.nome || canal.telefone || "esta conta";
     const confirmar = window.confirm(
-      `Deseja desconectar ${nomeCanal}? Os dados de conexão serão encerrados. O histórico de conversas e mensagens será preservado.`
+      `Deseja desconectar ${nomeCanal}? A conta sairá da lista de canais ativos. O histórico das conversas e mensagens será preservado.`
     );
     if (!confirmar) return;
 
@@ -319,8 +336,10 @@ export default function NumerosConectados({ usuario, onNavigate }) {
       setSucesso(
         dados.mensagem ||
         (tipo === "whatsapp"
-          ? "WhatsApp desconectado com sucesso."
-          : `${tipo === "instagram" ? "Instagram" : "Facebook"} desconectado com sucesso.`)
+          ? "WhatsApp desconectado. O canal saiu da lista de conexões ativas."
+          : tipo === "instagram"
+            ? "Direct do Instagram desconectado. O histórico das conversas foi preservado."
+            : "Messenger do Facebook desconectado. O histórico das conversas foi preservado.")
       );
     } catch (error) {
       console.error("Erro ao desconectar canal:", error);
@@ -377,15 +396,24 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     }
   }
 
-  const totalWhatsApp = canais.filter(
+  // Mantém canais pendentes visíveis, mas remove da tela os
+  // canais explicitamente desconectados/inativos.
+  const canaisVisiveis = canais.filter(
+    (canal) => !canalEstaDesconectado(canal)
+  );
+
+  // Os indicadores contam somente conexões efetivamente ativas.
+  const canaisConectados = canais.filter(canalEstaConectado);
+
+  const totalWhatsApp = canaisConectados.filter(
     (canal) => identificarTipoCanal(canal) === "whatsapp"
   ).length;
 
-  const totalInstagram = canais.filter(
+  const totalInstagram = canaisConectados.filter(
     (canal) => identificarTipoCanal(canal) === "instagram"
   ).length;
 
-  const totalFacebook = canais.filter(
+  const totalFacebook = canaisConectados.filter(
     (canal) => identificarTipoCanal(canal) === "facebook"
   ).length;
 
@@ -536,7 +564,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
         </div>
       ) : (
         <div style={listaGrid}>
-          {canais.map((canal) => {
+          {canaisVisiveis.map((canal) => {
             const tipoCanal = identificarTipoCanal(canal);
             const provedorCanal = canal.provider || canal.provedor || "Canal de atendimento";
             const ehWhatsAppQr =
@@ -568,15 +596,27 @@ export default function NumerosConectados({ usuario, onNavigate }) {
               </div>
 
               <h3 style={canalTitulo}>
-                {canal.nome || "Canal sem nome"}
+                {tipoCanal === "instagram"
+                  ? "Direct do Instagram"
+                  : tipoCanal === "facebook"
+                    ? "Messenger do Facebook"
+                    : canal.nome || "Canal sem nome"}
               </h3>
 
               <p style={identificador}>
-                {canal.identificador || canal.telefone || "Sem identificador"}
+                {tipoCanal === "instagram"
+                  ? canal.nome || canal.identificador || "@doutordetodos"
+                  : tipoCanal === "facebook"
+                    ? canal.nome || canal.identificador || "Doutor de todos"
+                    : canal.identificador || canal.telefone || "Sem identificador"}
               </p>
 
               <p style={textoSecundario}>
-                {provedorCanal}
+                {tipoCanal === "instagram"
+                  ? "Direct • Instagram"
+                  : tipoCanal === "facebook"
+                    ? "Messenger • Facebook"
+                    : provedorCanal}
               </p>
 
               <div style={departamentoTag}>
@@ -611,7 +651,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
             );
           })}
 
-          {canais.length === 0 && (
+          {canaisVisiveis.length === 0 && (
             <div style={vazio}>
               <MessageCircle size={30} color="#94a3b8" />
 
