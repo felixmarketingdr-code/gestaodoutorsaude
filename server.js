@@ -322,17 +322,17 @@ app.get("/api/health", (req, res) => {
 
       instagramOAuth:
         Boolean(process.env.META_APP_ID) &&
-        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_APP_SECRET_FACEBOOK) &&
         Boolean(process.env.META_INSTAGRAM_REDIRECT_URI),
 
       facebookOAuth:
         Boolean(process.env.META_APP_ID) &&
-        Boolean(process.env.META_APP_SECRET) &&
+        Boolean(process.env.META_APP_SECRET_FACEBOOK) &&
         Boolean(process.env.META_FACEBOOK_REDIRECT_URI),
 
       metaWebhook:
         Boolean(process.env.META_VERIFY_TOKEN) &&
-        Boolean(process.env.META_APP_SECRET),
+        Boolean(process.env.META_APP_SECRET_FACEBOOK),
     },
 
     data: new Date().toISOString(),
