@@ -1,4 +1,3 @@
-
 const express = require("express");
 const crypto = require("crypto");
 
@@ -13,24 +12,90 @@ const router = express.Router();
 // CONFIGURAÇÕES
 // ======================================================
 
-const META_APP_SECRET = process.env.META_APP_SECRET;
-const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN;
+const META_APP_SECRET_FACEBOOK =
+  process.env.META_APP_SECRET_FACEBOOK;
+
+const META_VERIFY_TOKEN =
+  process.env.META_VERIFY_TOKEN;
+
+const EMPRESA_ID =
+  process.env.DOUTOR_SAUDE_EMPRESA_ID ||
+  "doutor-saude-familiar";
+
+// ======================================================
+// FUNÇÕES AUXILIARES
+// ======================================================
+
+function normalizarIdentificador(valor) {
+  return String(valor || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function converterTimestampMeta(valor) {
+  let timestamp = Number(valor);
+
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return Timestamp.now();
+  }
+
+  // A Meta normalmente envia milissegundos.
+  // Se vier em segundos, converte para milissegundos.
+
+  if (timestamp < 1000000000000) {
+    timestamp *= 1000;
+  }
+
+  return Timestamp.fromMillis(timestamp);
+}
+
+function gerarIdMensagem(messageId) {
+  if (!messageId) {
+    return crypto.randomUUID();
+  }
+
+  return crypto
+    .createHash("sha256")
+    .update(String(messageId))
+    .digest("hex");
+}
+
+function obterDataEmMillis(valor) {
+  if (!valor) return 0;
+
+  if (typeof valor.toMillis === "function") {
+    return valor.toMillis();
+  }
+
+  if (valor instanceof Date) {
+    return valor.getTime();
+  }
+
+  return 0;
+}
 
 // ======================================================
 // VALIDAR ASSINATURA DA META
 // ======================================================
 
 function validarAssinaturaMeta(req) {
-  if (!META_APP_SECRET || !Buffer.isBuffer(req.rawBody)) {
+  if (
+    !META_APP_SECRET_FACEBOOK ||
+    !Buffer.isBuffer(req.rawBody)
+  ) {
     console.error(
       "[Meta Webhook] App Secret ou corpo original ausente."
     );
+
     return false;
   }
 
-  const assinatura = req.headers["x-hub-signature-256"];
+  const assinatura =
+    req.headers["x-hub-signature-256"];
 
-  if (!assinatura) return false;
+  if (!assinatura) {
+    return false;
+  }
 
   const partes = String(assinatura).split("=");
 
@@ -42,15 +107,17 @@ function validarAssinaturaMeta(req) {
     return false;
   }
 
-  const assinaturaRecebida = Buffer.from(partes[1], "hex");
+  const assinaturaRecebida =
+    Buffer.from(partes[1], "hex");
 
   const assinaturaEsperada = crypto
-    .createHmac("sha256", META_APP_SECRET)
+    .createHmac("sha256", META_APP_SECRET_FACEBOOK)
     .update(req.rawBody)
     .digest();
 
   if (
-    assinaturaRecebida.length !== assinaturaEsperada.length
+    assinaturaRecebida.length !==
+    assinaturaEsperada.length
   ) {
     return false;
   }
@@ -81,7 +148,9 @@ router.get("/", (req, res) => {
       "[Meta Webhook] Verificação concluída com sucesso."
     );
 
-    return res.status(200).send(String(desafio));
+    return res
+      .status(200)
+      .send(String(desafio));
   }
 
   console.warn(
@@ -96,7 +165,9 @@ router.get("/", (req, res) => {
 // ======================================================
 
 async function localizarIntegracao(canal, contaId) {
-  if (!canal || !contaId) return null;
+  if (!canal || !contaId) {
+    return null;
+  }
 
   const documentoId = `${canal}_${contaId}`;
 
@@ -107,45 +178,67 @@ async function localizarIntegracao(canal, contaId) {
   const snapshot = await referencia.get();
 
   if (snapshot.exists) {
+    const dados = snapshot.data() || {};
+
+    if (
+      dados.tipo !== canal ||
+      !dados.accessToken
+    ) {
+      return null;
+    }
+
     return {
       id: snapshot.id,
-      ...snapshot.data(),
+      ...dados,
+      empresaId: EMPRESA_ID,
     };
   }
 
-  // Localização alternativa para contas profissionais
-  // do Instagram vinculadas a uma Página.
+  // Busca alternativa para Instagram profissional,
+  // caso a conta esteja vinculada por outro identificador.
 
   if (canal === "instagram") {
     const consulta = await db
       .collection("integracoes_meta_tokens")
-      .where("instagramId", "==", contaId)
+      .where("instagramId", "==", String(contaId))
       .where("tipo", "==", "instagram")
       .limit(1)
       .get();
 
     if (!consulta.empty) {
       const documento = consulta.docs[0];
+      const dados = documento.data() || {};
+
+      if (!dados.accessToken) {
+        return null;
+      }
 
       return {
         id: documento.id,
-        ...documento.data(),
+        ...dados,
+        empresaId: EMPRESA_ID,
       };
     }
 
     const consultaPagina = await db
       .collection("integracoes_meta_tokens")
-      .where("pageId", "==", contaId)
+      .where("pageId", "==", String(contaId))
       .where("tipo", "==", "instagram")
       .limit(1)
       .get();
 
     if (!consultaPagina.empty) {
       const documento = consultaPagina.docs[0];
+      const dados = documento.data() || {};
+
+      if (!dados.accessToken) {
+        return null;
+      }
 
       return {
         id: documento.id,
-        ...documento.data(),
+        ...dados,
+        empresaId: EMPRESA_ID,
       };
     }
   }
@@ -175,6 +268,10 @@ function identificarTipoMensagem(mensagem) {
 
   if (mensagem?.sticker_id) {
     return "sticker";
+  }
+
+  if (mensagem?.reaction) {
+    return "reaction";
   }
 
   if (mensagem?.quick_reply) {
@@ -224,18 +321,34 @@ function obterTextoMensagem(mensagem) {
 }
 
 // ======================================================
-// GERAR ID CONSISTENTE DA MENSAGEM
+// IDENTIFICAR CONTATO DO EVENTO
 // ======================================================
 
-function gerarIdMensagem(messageId) {
-  if (!messageId) {
-    return crypto.randomUUID();
+function obterContatoId(evento) {
+  const mensagem = evento.message || {};
+
+  const ehEco = mensagem.is_echo === true;
+
+  // Mensagem recebida:
+  // o contato é o remetente.
+  //
+  // Eco de mensagem enviada:
+  // o contato é o destinatário.
+  //
+  // Eventos de leitura:
+  // o contato que leu é identificado pelo sender.
+
+  if (evento.read) {
+    return evento.sender?.id || null;
   }
 
-  return crypto
-    .createHash("sha256")
-    .update(String(messageId))
-    .digest("hex");
+  if (evento.delivery) {
+    return evento.recipient?.id || null;
+  }
+
+  return ehEco
+    ? evento.recipient?.id || null
+    : evento.sender?.id || null;
 }
 
 // ======================================================
@@ -250,58 +363,41 @@ async function gravarMensagem({
 }) {
   const mensagem = evento.message;
 
-  const remetenteId = evento.sender?.id;
-  const destinatarioId = evento.recipient?.id;
+  const contatoId = obterContatoId(evento);
 
-  if (
-    !mensagem ||
-    (!remetenteId && !destinatarioId)
-  ) {
+  if (!mensagem || !contatoId) {
+    console.warn(
+      "[Meta Webhook] Mensagem sem conteúdo ou contato identificado."
+    );
+
     return;
   }
 
   const ehEco = mensagem.is_echo === true;
 
-  // Mensagem recebida: o cliente é o remetente.
-  // Mensagem enviada: o cliente é o destinatário.
-
-  const contatoId = ehEco
-    ? destinatarioId
-    : remetenteId;
-
-  if (!contatoId) {
-    console.warn(
-      "[Meta Webhook] Evento sem identificador do contato."
-    );
-    return;
-  }
-
-  const empresaId = integracao.empresaId;
-
-  if (!empresaId || !integracao.accessToken) {
+  if (!integracao?.accessToken) {
     console.error(
-      "[Meta Webhook] Integração sem empresa ou token:",
-      integracao.id
+      "[Meta Webhook] Integração sem token:",
+      integracao?.id
     );
+
     return;
   }
+
+  const empresaId = EMPRESA_ID;
 
   const tipo = identificarTipoMensagem(mensagem);
   const texto = obterTextoMensagem(mensagem);
 
-  const timestampEvento = evento.timestamp
-    ? Number(evento.timestamp)
-    : Date.now();
+  const dataMensagem = converterTimestampMeta(
+    evento.timestamp
+  );
 
-  const dataMensagem = Number.isFinite(timestampEvento)
-    ? Timestamp.fromMillis(timestampEvento)
-    : Timestamp.now();
+  const identificadorSeguro =
+    normalizarIdentificador(contatoId);
 
-  const identificadorSeguro = String(contatoId)
-    .replace(/[^a-zA-Z0-9_-]/g, "_");
-
-  // Identificação da conversa por canal, empresa,
-  // conta conectada e contato.
+  // Cada conversa fica vinculada a:
+  // canal + empresa + conta + contato.
 
   const conversaId = [
     canal,
@@ -330,6 +426,8 @@ async function gravarMensagem({
 
   const dadosMensagem = {
     canal,
+    empresaId,
+
     texto,
     conteudo: texto,
     tipo,
@@ -339,6 +437,7 @@ async function gravarMensagem({
       : "recebida",
 
     contatoId,
+    metaContaId: contaId,
 
     metaMessageId: mensagemIdOriginal,
 
@@ -377,14 +476,15 @@ async function gravarMensagem({
       ? "enviada"
       : "recebida",
 
-    atualizadoEm: Timestamp.now(),
+    atualizadoEm: dataMensagem,
 
     status: "aberta",
 
     departamento: "atendimento",
   };
 
-  // Evita gravar a mesma mensagem duas vezes.
+  // Evita duplicidade e impede que um evento antigo
+  // substitua a última mensagem mais recente.
 
   await db.runTransaction(async (transaction) => {
     const mensagemExistente =
@@ -394,16 +494,48 @@ async function gravarMensagem({
       return;
     }
 
+    const conversaSnapshot =
+      await transaction.get(conversaRef);
+
+    const conversaAtual =
+      conversaSnapshot.exists
+        ? conversaSnapshot.data() || {}
+        : {};
+
+    const ultimaAtualizacao = obterDataEmMillis(
+      conversaAtual.atualizadoEm
+    );
+
+    const dataEvento = dataMensagem.toMillis();
+
     transaction.set(
       mensagemRef,
       dadosMensagem
     );
 
-    transaction.set(
-      conversaRef,
-      dadosConversa,
-      { merge: true }
-    );
+    if (
+      !conversaSnapshot.exists ||
+      dataEvento >= ultimaAtualizacao
+    ) {
+      transaction.set(
+        conversaRef,
+        dadosConversa,
+        { merge: true }
+      );
+    } else {
+      transaction.set(
+        conversaRef,
+        {
+          canal,
+          empresaId,
+          contatoId,
+          metaContaId: contaId,
+          [tipoConta]: contaId,
+          metaTokenId: integracao.id,
+        },
+        { merge: true }
+      );
+    }
   });
 
   console.log(
@@ -414,7 +546,7 @@ async function gravarMensagem({
 }
 
 // ======================================================
-// ATUALIZAR STATUS DE ENTREGA
+// ATUALIZAR STATUS POR ID DA MENSAGEM
 // ======================================================
 
 async function atualizarStatusMensagem({
@@ -447,7 +579,9 @@ async function atualizarStatusMensagem({
       .limit(20)
       .get();
 
-    if (consulta.empty) continue;
+    if (consulta.empty) {
+      continue;
+    }
 
     const batch = db.batch();
 
@@ -471,6 +605,98 @@ async function atualizarStatusMensagem({
 }
 
 // ======================================================
+// ATUALIZAR STATUS DE LEITURA POR WATERMARK
+// ======================================================
+
+async function atualizarLeituraPorWatermark({
+  canal,
+  contaId,
+  contatoId,
+  watermark,
+}) {
+  if (
+    !canal ||
+    !contaId ||
+    !contatoId ||
+    !watermark
+  ) {
+    return;
+  }
+
+  const dataLimite = converterTimestampMeta(watermark);
+
+  const identificadorSeguro =
+    normalizarIdentificador(contatoId);
+
+  const conversaId = [
+    canal,
+    EMPRESA_ID,
+    contaId,
+    identificadorSeguro,
+  ].join("_");
+
+  const conversaRef = db
+    .collection("atendimento_conversas")
+    .doc(conversaId);
+
+  const conversaSnapshot = await conversaRef.get();
+
+  if (!conversaSnapshot.exists) {
+    return;
+  }
+
+  const mensagensSnapshot = await conversaRef
+    .collection("mensagens")
+    .orderBy("criadoEm", "desc")
+    .limit(200)
+    .get();
+
+  if (mensagensSnapshot.empty) {
+    return;
+  }
+
+  const mensagensParaAtualizar =
+    mensagensSnapshot.docs.filter((documento) => {
+      const dados = documento.data() || {};
+
+      const criadoEm = dados.criadoEm;
+
+      if (!criadoEm?.toMillis) {
+        return false;
+      }
+
+      return (
+        dados.direcao === "enviada" &&
+        criadoEm.toMillis() <= dataLimite.toMillis() &&
+        dados.status !== "read"
+      );
+    });
+
+  if (!mensagensParaAtualizar.length) {
+    return;
+  }
+
+  const batch = db.batch();
+
+  for (const documento of mensagensParaAtualizar) {
+    batch.set(
+      documento.ref,
+      {
+        status: "read",
+        statusAtualizadoEm: Timestamp.now(),
+      },
+      { merge: true }
+    );
+  }
+
+  await batch.commit();
+
+  console.log(
+    `[Meta Webhook] ${mensagensParaAtualizar.length} mensagem(ns) marcada(s) como lida(s).`
+  );
+}
+
+// ======================================================
 // PROCESSAR EVENTOS DE UMA CONTA
 // ======================================================
 
@@ -480,7 +706,12 @@ async function processarEventosEntrada({
 }) {
   const contaId = String(entrada.id || "");
 
-  if (!contaId) return;
+  if (!contaId) {
+    return;
+  }
+
+  // O ID da entrada é o ID da conta profissional
+  // do Instagram ou da Página do Facebook.
 
   const integracao = await localizarIntegracao(
     canal,
@@ -491,19 +722,20 @@ async function processarEventosEntrada({
     console.warn(
       `[Meta Webhook] Integração ${canal} não localizada para ${contaId}.`
     );
+
     return;
   }
 
-  if (
-    !integracao.accessToken ||
-    !integracao.empresaId
-  ) {
+  if (!integracao.accessToken) {
     console.warn(
-      "[Meta Webhook] Integração sem token ou empresa:",
+      "[Meta Webhook] Integração sem token:",
       integracao.id
     );
+
     return;
   }
+
+  integracao.empresaId = EMPRESA_ID;
 
   const eventos = entrada.messaging || [];
 
@@ -529,8 +761,7 @@ async function processarEventosEntrada({
         });
       }
 
-      // Confirmação de leitura.
-      // O webhook pode informar watermark, não o MID.
+      // Confirmação de leitura por MID.
 
       if (evento.read?.mid) {
         await atualizarStatusMensagem({
@@ -539,9 +770,24 @@ async function processarEventosEntrada({
         });
       }
 
+      // Confirmação de leitura por watermark.
+      // O sender é o contato que leu a mensagem.
+
       if (evento.read?.watermark) {
+        await atualizarLeituraPorWatermark({
+          canal,
+          contaId,
+          contatoId: evento.sender?.id,
+          watermark: evento.read.watermark,
+        });
+      }
+
+      // Postbacks e respostas rápidas podem chegar
+      // como eventos separados de mensagem.
+
+      if (evento.postback) {
         console.log(
-          `[Meta Webhook] Evento de leitura recebido para ${canal}.`
+          `[Meta Webhook] Postback recebido no canal ${canal}.`
         );
       }
 
@@ -576,6 +822,7 @@ async function processarEventoMeta(payload) {
       "[Meta Webhook] Evento ignorado:",
       payload.object
     );
+
     return;
   }
 
@@ -614,6 +861,17 @@ router.post("/", (req, res) => {
 
   if (!payload || !payload.object) {
     return res.sendStatus(400);
+  }
+
+  if (
+    !["instagram", "page"].includes(payload.object)
+  ) {
+    console.log(
+      "[Meta Webhook] Objeto não utilizado:",
+      payload.object
+    );
+
+    return res.sendStatus(200);
   }
 
   // Confirma o recebimento para a Meta imediatamente.
