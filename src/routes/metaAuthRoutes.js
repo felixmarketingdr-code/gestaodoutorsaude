@@ -40,6 +40,9 @@ const FACEBOOK_SCOPES = [
   "pages_read_engagement",
   "pages_manage_metadata",
   "pages_messaging",
+  // Permissões do Instagram Messaging via Página vinculada (Graph API).
+  "instagram_basic",
+  "instagram_manage_messages",
 ].join(",");
 
 const INSTAGRAM_SCOPES = [
@@ -224,7 +227,7 @@ function validarConfiguracaoBase() {
 }
 
 function obterRetornoGestao(resultado) {
-  return `${FRONTEND_URL}/whatsapp?meta=${encodeURIComponent(resultado)}`;
+  return `${FRONTEND_URL}/whatsapp/numeros?meta=${encodeURIComponent(resultado)}`;
 }
 
 // ======================================================
@@ -1407,6 +1410,275 @@ router.post(
     }
   }
 );
+
+// ======================================================
+// SINCRONIZAR CAIXA DE ENTRADA FACEBOOK / INSTAGRAM
+// POST /api/meta/sincronizar
+//
+// A listagem oficial das conversas de Messenger e Instagram
+// usa a edge da Página e um Page Access Token. Para Instagram,
+// a Página precisa estar vinculada à conta profissional e o
+// token precisa ter as permissões instagram_basic e
+// instagram_manage_messages, além das permissões de Página.
+// O login Instagram independente (graph.instagram.com) continua
+// preservado para o fluxo atual, mas sozinho não fornece Page Token.
+// ======================================================
+
+function dataMetaParaTimestamp(valor) {
+  if (!valor) return Timestamp.now();
+  const data = new Date(valor);
+  return Number.isNaN(data.getTime())
+    ? Timestamp.now()
+    : Timestamp.fromDate(data);
+}
+
+function extrairParticipantes(conversaMeta) {
+  const dados = conversaMeta?.participants?.data || [];
+  return Array.isArray(dados) ? dados : [];
+}
+
+function montarIdConversaMeta(canal, empresaId, contaId, contatoId) {
+  return `${canal}_${empresaId}_${contaId}_${contatoId}`
+    .replace(/[^A-Za-z0-9_-]/g, "_")
+    .slice(0, 900);
+}
+
+async function buscarTodasPaginasGraph(path, accessToken, params = {}, maxPaginas = 5) {
+  const resultados = [];
+  let cursor = null;
+
+  for (let pagina = 0; pagina < maxPaginas; pagina += 1) {
+    const resposta = await graphGet(path, accessToken, {
+      ...params,
+      ...(cursor ? { after: cursor } : {}),
+    });
+    resultados.push(...(Array.isArray(resposta?.data) ? resposta.data : []));
+    cursor = resposta?.paging?.cursors?.after || null;
+    if (!resposta?.paging?.next || !cursor) break;
+  }
+
+  return resultados;
+}
+
+function normalizarMensagemMeta(mensagem, canal, contaId, contatoId, contaNome) {
+  const remetenteId = String(mensagem?.from?.id || "");
+  const enviada = remetenteId === String(contaId);
+  const texto = mensagem?.message || mensagem?.text || "";
+  const attachments = mensagem?.attachments?.data || [];
+  const messageId = mensagem?.id || null;
+  const criadoEm = dataMetaParaTimestamp(mensagem?.created_time);
+
+  return {
+    id: messageId,
+    canal,
+    direcao: enviada ? "enviada" : "recebida",
+    texto,
+    conteudo: texto,
+    tipo: attachments.length ? "attachment" : "text",
+    attachments,
+    contatoId,
+    remetenteId: remetenteId || null,
+    remetenteNome: mensagem?.from?.name || null,
+    destinatarioId: mensagem?.to?.data?.[0]?.id || null,
+    metaMessageId: messageId,
+    criadoEm,
+    status: "recebida",
+    origem: "meta_sync",
+    ...(contaNome ? { contaNome } : {}),
+  };
+}
+
+async function sincronizarCanalMeta({ canal, integracao, empresaId }) {
+  const pageId = String(integracao.pageId || integracao.metaId || "");
+  const pageToken = integracao.pageAccessToken ||
+    (integracao.tipo === "facebook" ? integracao.accessToken : null);
+
+  if (!pageId || !pageToken) {
+    throw new Error(
+      canal === "instagram"
+        ? "Para importar o Direct, conecte também a Página do Facebook vinculada ao Instagram com as permissões instagram_basic e instagram_manage_messages. O token do Instagram Login independente não substitui o token da Página nesta consulta."
+        : "A integração não possui Page ID ou Page Access Token válido. Reconecte o Facebook."
+    );
+  }
+
+  const contaId = canal === "instagram"
+    ? String(integracao.instagramId || META_TARGET_INSTAGRAM_ID)
+    : pageId;
+  const plataforma = canal === "instagram" ? "instagram" : "messenger";
+
+  const threads = await buscarTodasPaginasGraph(
+    `${pageId}/conversations`,
+    pageToken,
+    {
+      platform: plataforma,
+      fields: "id,updated_time,participants",
+      limit: 100,
+    },
+    5
+  );
+
+  let conversasImportadas = 0;
+  let mensagensImportadas = 0;
+  const avisos = [];
+
+  for (const thread of threads) {
+    const participantes = extrairParticipantes(thread);
+    const contato = participantes.find(
+      (p) => String(p?.id || "") !== String(contaId) &&
+        String(p?.id || "") !== String(pageId)
+    );
+    const contatoId = String(contato?.id || "");
+
+    if (!thread?.id || !contatoId) {
+      avisos.push(`Conversa ${thread?.id || "sem ID"} ignorada: participante externo não identificado.`);
+      continue;
+    }
+
+    const conversaId = montarIdConversaMeta(canal, empresaId, contaId, contatoId);
+    const conversaRef = db.collection("atendimento_conversas").doc(conversaId);
+    const nomeContato = contato?.name || contato?.username || null;
+
+    const listaMensagens = await buscarTodasPaginasGraph(
+      `${thread.id}/messages`,
+      pageToken,
+      {
+        fields: "id,created_time,from,to,message,attachments",
+        limit: 100,
+      },
+      3
+    );
+
+    const mensagensOrdenadas = listaMensagens.sort((a, b) =>
+      new Date(a.created_time || 0).getTime() - new Date(b.created_time || 0).getTime()
+    );
+
+    const batch = db.batch();
+    let ultimaMensagem = null;
+    let ultimaDirecao = null;
+
+    for (const mensagem of mensagensOrdenadas) {
+      const normalizada = normalizarMensagemMeta(
+        mensagem,
+        canal,
+        contaId,
+        contatoId,
+        integracao.username || integracao.nome || null
+      );
+      const messageKey = normalizada.metaMessageId
+        ? crypto.createHash("sha256").update(String(normalizada.metaMessageId)).digest("hex")
+        : crypto.randomUUID();
+      const mensagemRef = conversaRef.collection("mensagens").doc(messageKey);
+      const { id: _id, ...dadosMensagem } = normalizada;
+      batch.set(mensagemRef, dadosMensagem, { merge: true });
+      mensagensImportadas += 1;
+      if (normalizada.texto || normalizada.attachments?.length) {
+        ultimaMensagem = normalizada.texto || "Anexo recebido";
+        ultimaDirecao = normalizada.direcao;
+      }
+    }
+
+    const atualizadoEm = dataMetaParaTimestamp(thread.updated_time);
+    batch.set(conversaRef, {
+      canal,
+      tipoCanal: canal,
+      plataforma: canal === "instagram" ? "Instagram" : "Facebook",
+      origem: "meta_sync",
+      empresaId,
+      contatoId,
+      contatoNome: nomeContato,
+      nome: nomeContato,
+      metaContaId: contaId,
+      metaConversaId: String(thread.id),
+      metaTokenId: canal === "instagram" ? `instagram_${contaId}` : `facebook_${pageId}`,
+      pageId,
+      ...(canal === "instagram" ? { instagramId: contaId } : {}),
+      ultimaMensagem: ultimaMensagem || "",
+      ultimaDirecao: ultimaDirecao || null,
+      atualizadoEm,
+      status: "aberta",
+      sincronizadoEm: Timestamp.now(),
+    }, { merge: true });
+
+    await batch.commit();
+    conversasImportadas += 1;
+  }
+
+  return { conversasImportadas, mensagensImportadas, avisos };
+}
+
+router.post(
+  "/sincronizar",
+  autenticar,
+  async (req, res) => {
+    try {
+      const canal = String(req.body?.canal || "").toLowerCase();
+      if (!["facebook", "instagram"].includes(canal)) {
+        return res.status(400).json({
+          sucesso: false,
+          mensagem: "Informe canal como facebook ou instagram.",
+        });
+      }
+
+      const empresaId = obterEmpresaId(req.usuario);
+      let integracao = null;
+
+      if (canal === "facebook") {
+        const ref = db.collection("integracoes_meta_tokens").doc(`facebook_${META_TARGET_PAGE_ID}`);
+        const snap = await ref.get();
+        if (snap.exists) integracao = snap.data() || null;
+      } else {
+        // Para ler Direct pelo endpoint oficial Page Conversations,
+        // usamos o token da Página vinculada ao Instagram.
+        const igRef = db.collection("integracoes_meta_tokens").doc(`instagram_${META_TARGET_INSTAGRAM_ID}`);
+        const igSnap = await igRef.get();
+        const ig = igSnap.exists ? igSnap.data() || {} : {};
+        const fbRef = db.collection("integracoes_meta_tokens").doc(`facebook_${META_TARGET_PAGE_ID}`);
+        const fbSnap = await fbRef.get();
+        const fb = fbSnap.exists ? fbSnap.data() || {} : {};
+        if (fbSnap.exists) {
+          integracao = {
+            ...fb,
+            tipo: "facebook",
+            instagramId: ig.instagramId || META_TARGET_INSTAGRAM_ID,
+            username: ig.username || null,
+          };
+        }
+      }
+
+      if (!integracao || integracao.ativo !== true || !integracao.accessToken) {
+        return res.status(404).json({
+          sucesso: false,
+          mensagem: "Canal Meta não conectado ou token inativo. Conecte a conta antes de sincronizar.",
+        });
+      }
+
+      if (String(integracao.empresaId || "") !== String(empresaId)) {
+        return res.status(403).json({
+          sucesso: false,
+          mensagem: "A integração não pertence a esta empresa.",
+        });
+      }
+
+      const resultado = await sincronizarCanalMeta({ canal, integracao, empresaId });
+      return res.status(200).json({
+        sucesso: true,
+        mensagem: "Sincronização concluída. As conversas permitidas pela Meta foram gravadas no atendimento.",
+        canal,
+        ...resultado,
+      });
+    } catch (error) {
+      const status = error?.response?.status || 500;
+      console.error("[Meta] Erro ao sincronizar inbox:", erroMeta(error));
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        sucesso: false,
+        mensagem: "Não foi possível sincronizar as conversas da Meta.",
+        detalhe: erroMeta(error),
+        codigoMeta: error?.response?.data?.error?.code || null,
+      });
+    }
+  }
+);
+
 // ======================================================
 // DESCONECTAR SEM APAGAR HISTÓRICO
 // ======================================================
