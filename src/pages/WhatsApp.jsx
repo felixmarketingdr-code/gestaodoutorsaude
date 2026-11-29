@@ -309,6 +309,37 @@ export default function WhatsApp({ usuario, onNavigate }) {
   const [erro, setErro] = useState("");
   const [sucesso, setSucesso] = useState("");
 
+  // Resultado do OAuth: o callback retorna diretamente para /whatsapp.
+  useEffect(() => {
+    const parametros = new URLSearchParams(window.location.search);
+    const resultado = parametros.get("meta");
+    if (!resultado) return;
+
+    const mensagens = {
+      instagram_conectado: "Instagram Direct conectado. A Central de Conversas está pronta para receber mensagens após a confirmação do webhook.",
+      instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser conferida no painel da Meta.",
+      instagram_erro: "Não foi possível concluir a conexão do Instagram. Confira as configurações da Meta e tente novamente.",
+      facebook_conectado: "Messenger do Facebook conectado. A Central de Conversas está pronta para receber mensagens após a confirmação do webhook.",
+      facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook das Páginas no painel da Meta.",
+      facebook_erro: "Não foi possível concluir a conexão do Facebook. Confira as configurações da Meta e tente novamente.",
+    };
+
+    if (mensagens[resultado]) {
+      if (resultado.endsWith("_erro")) {
+        setErro(mensagens[resultado]);
+        setSucesso("");
+      } else {
+        setSucesso(mensagens[resultado]);
+        setErro("");
+      }
+    }
+
+    parametros.delete("meta");
+    const query = parametros.toString();
+    const urlLimpa = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, document.title, urlLimpa);
+  }, []);
+
   const [mostrarRedirecionamento, setMostrarRedirecionamento] =
     useState(false);
 

@@ -176,13 +176,15 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
     const mensagens = {
       instagram_conectado: "Direct do Instagram autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
+      instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser conferida no painel da Meta.",
       instagram_erro: "A Meta não concluiu a conexão do Instagram. Tente autorizar novamente.",
       facebook_conectado: "Messenger da Página do Facebook autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
+      facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook das Páginas no painel da Meta.",
       facebook_erro: "A Meta não concluiu a conexão do Facebook. Tente autorizar novamente.",
     };
 
     if (resultado && mensagens[resultado]) {
-      if (resultado.endsWith("_conectado")) {
+      if (resultado.endsWith("_conectado") || resultado.endsWith("_parcial")) {
         setSucesso(mensagens[resultado]);
         setErro("");
       } else {
