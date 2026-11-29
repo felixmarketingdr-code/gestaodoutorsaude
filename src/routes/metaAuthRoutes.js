@@ -1818,45 +1818,115 @@ router.get(
       const empresaId =
         obterEmpresaId(req.usuario);
 
+      // Lê os canais sem consulta composta para não depender de índice
+      // adicional. A coleção contém apenas metadados seguros da conexão.
       const snapshot = await db
         .collection("atendimento_canais")
         .where("empresaId", "==", empresaId)
-        .where("provider", "==", "Meta")
         .get();
 
-      const canais = snapshot.docs.map(
-        (doc) => {
+      const documentosMeta = snapshot.docs.filter((doc) => {
+        const data = doc.data() || {};
+        const canal = String(data.canal || data.tipo || "").toLowerCase();
+        return ["instagram", "facebook"].includes(canal);
+      });
+
+      // Recupera metadados do canal caso uma versão anterior tenha salvo
+      // o token, mas não tenha criado o documento correspondente em
+      // atendimento_canais. O token permanece somente no backend.
+      const tokensSnapshot = await db
+        .collection("integracoes_meta_tokens")
+        .where("empresaId", "==", empresaId)
+        .get();
+
+      const idsDeCanais = new Set(documentosMeta.map((doc) => doc.id));
+      const batchReparo = db.batch();
+      let houveReparo = false;
+
+      for (const tokenDoc of tokensSnapshot.docs) {
+        if (idsDeCanais.has(tokenDoc.id)) continue;
+        const token = tokenDoc.data() || {};
+        const canal = String(token.canal || token.tipo || "").toLowerCase();
+        if (!["instagram", "facebook"].includes(canal)) continue;
+
+        const canalData = {
+          id: tokenDoc.id,
+          tipo: canal,
+          canal,
+          nome: token.username
+            ? `@${token.username}`
+            : canal === "instagram"
+              ? "Instagram profissional"
+              : "Página do Facebook",
+          username: token.username || null,
+          provider: "Meta",
+          plataforma: canal,
+          status: token.ativo === true ? "conectado" : "desconectado",
+          ativo: token.ativo === true,
+          metaId: token.metaId || token.instagramId || token.pageId || null,
+          metaContaId: token.metaId || token.instagramId || token.pageId || null,
+          pageId: token.pageId || null,
+          instagramId: token.instagramId || null,
+          conectadoPor: token.conectadoPor || null,
+          empresaId,
+          tokenTipo: token.tokenTipo || null,
+          webhookMetodo: token.webhookMetodo || null,
+          webhookInscrito: token.webhookInscrito === true,
+          webhookErro: token.webhookErro || null,
+          atualizadoEm: token.atualizadoEm || Timestamp.now(),
+        };
+
+        batchReparo.set(
+          db.collection("atendimento_canais").doc(tokenDoc.id),
+          canalData,
+          { merge: true }
+        );
+        houveReparo = true;
+      }
+
+      if (houveReparo) await batchReparo.commit();
+
+      const canais = await Promise.all(
+        documentosMeta.map(async (doc) => {
           const data = doc.data() || {};
+          const canal = String(data.canal || data.tipo || "").toLowerCase();
+          const tokenSnapshot = await db
+            .collection("integracoes_meta_tokens")
+            .doc(doc.id)
+            .get();
+          const token = tokenSnapshot.exists
+            ? tokenSnapshot.data() || {}
+            : {};
+
+          const conectado =
+            data.ativo === true &&
+            String(data.status || "").toLowerCase() === "conectado" &&
+            tokenSnapshot.exists &&
+            token.ativo === true &&
+            Boolean(token.accessToken);
 
           return {
             id: doc.id,
-
-            canal:
-              data.canal ||
-              data.tipo,
-
-            nome: data.nome || null,
-
-            status:
-              data.status ||
-              "desconectado",
-
-            ativo: data.ativo === true,
-
-            pageId:
-              data.pageId || null,
-
-            instagramId:
-              data.instagramId || null,
-
-            webhookInscrito:
-              data.webhookInscrito === true,
+            canal,
+            tipo: canal,
+            nome: data.nome || data.username || null,
+            username: data.username || null,
+            metaId: data.metaId || data.metaContaId || null,
+            metaContaId: data.metaContaId || data.metaId || null,
+            pageId: data.pageId || null,
+            instagramId: data.instagramId || null,
+            status: conectado ? "conectado" : "desconectado",
+            ativo: conectado,
+            webhookInscrito: data.webhookInscrito === true,
+            webhookErro: data.webhookErro || null,
+            atualizadoEm: data.atualizadoEm || null,
           };
-        }
+        })
       );
 
-      return res.json({
+      return res.status(200).json({
         sucesso: true,
+        empresaId,
         canais,
       });
     } catch (error) {
