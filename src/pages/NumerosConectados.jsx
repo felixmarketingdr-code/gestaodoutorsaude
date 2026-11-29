@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   collection,
@@ -118,6 +118,8 @@ function canalEstaConectado(canal) {
 
 export default function NumerosConectados({ usuario, onNavigate }) {
   const [canais, setCanais] = useState([]);
+  const [canaisApi, setCanaisApi] = useState([]);
+  const [atualizandoStatus, setAtualizandoStatus] = useState(false);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState("");
   const [sucesso, setSucesso] = useState("");
@@ -133,6 +135,41 @@ export default function NumerosConectados({ usuario, onNavigate }) {
   const [qrCode, setQrCode] = useState("");
   const [sessaoId, setSessaoId] = useState("");
   const [desconectandoId, setDesconectandoId] = useState("");
+
+  // Consulta o backend para confirmar conexões Meta sem expor tokens ao navegador.
+  const atualizarStatusMeta = useCallback(async (silencioso = false) => {
+    if (!usuario?.uid) return;
+    if (!silencioso) setAtualizandoStatus(true);
+    try {
+      const token = await obterToken();
+      const resposta = await fetch(`${API_URL}/api/meta/status`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        cache: "no-store",
+      });
+      const dados = await resposta.json().catch(() => ({}));
+      if (!resposta.ok || dados.sucesso === false) {
+        throw new Error(dados.mensagem || dados.erro || `Falha ao consultar status das contas (${resposta.status}).`);
+      }
+      setCanaisApi(Array.isArray(dados.canais) ? dados.canais : []);
+    } catch (error) {
+      console.error("Erro ao consultar /api/meta/status:", error);
+      if (!silencioso) setErro(error.message || "Não foi possível atualizar as contas Meta.");
+    } finally {
+      if (!silencioso) setAtualizandoStatus(false);
+    }
+  }, [usuario?.uid]);
+
+  // Backend prevalece para Instagram/Facebook; Firestore continua fornecendo os demais canais.
+  const canaisCombinados = (() => {
+    const mapa = new Map();
+    canais.forEach((canal) => mapa.set(canal.id, canal));
+    canaisApi.forEach((canal) => {
+      const anterior = mapa.get(canal.id) || {};
+      mapa.set(canal.id, { ...anterior, ...canal });
+    });
+    return Array.from(mapa.values());
+  })();
 
   useEffect(() => {
     if (!usuario?.uid) {
@@ -164,6 +201,14 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     return () => cancelar();
   }, [usuario?.uid]);
 
+  // Atualiza ao abrir a tela e periodicamente após a autorização OAuth.
+  useEffect(() => {
+    if (!usuario?.uid) return undefined;
+    atualizarStatusMeta(true);
+    const intervalo = window.setInterval(() => atualizarStatusMeta(true), 15000);
+    return () => window.clearInterval(intervalo);
+  }, [usuario?.uid, atualizarStatusMeta]);
+
   // Processa o retorno OAuth. O backend deve redirecionar para
   // /whatsapp/numeros?meta=instagram_conectado (ou facebook_conectado).
   // Se esta tela for montada em outra rota, força a rota canônica preservando o resultado.
@@ -182,10 +227,10 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     }
 
     const mensagens = {
-      instagram_conectado: "Instagram autorizado pela Meta. A conexão será exibida assim que o registro OAuth for recebido do Firestore.",
+      instagram_conectado: "Instagram autorizado pela Meta. Atualizando a lista de contas conectadas.",
       instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser concluída.",
       instagram_erro: "A Meta não concluiu a conexão do Instagram. Verifique os logs do backend.",
-      facebook_conectado: "Facebook autorizado pela Meta. A conexão será exibida assim que o registro OAuth for recebido do Firestore.",
+      facebook_conectado: "Facebook autorizado pela Meta. Atualizando a lista de contas conectadas.",
       facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook da Página.",
       facebook_erro: "A Meta não concluiu a conexão do Facebook. Verifique os logs do backend.",
     };
@@ -206,7 +251,8 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     const novaQuery = parametros.toString();
     const novaUrl = `${rotaNumeros}${novaQuery ? `?${novaQuery}` : ""}${window.location.hash}`;
     window.history.replaceState({}, document.title, novaUrl);
-  }, []);
+    atualizarStatusMeta(true);
+  }, [atualizarStatusMeta]);
 
   // Confirma visualmente a conexão somente quando o canal correto
   // realmente aparece como conectado no Firestore.
@@ -226,7 +272,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     if (conectadoInstagram || conectadoFacebook) {
       setErro("");
     }
-  }, [canais]);
+  }, [canais, canaisApi]);
 
   function abrirModal(tipo) {
     setTipoNovo(tipo);
@@ -453,12 +499,12 @@ export default function NumerosConectados({ usuario, onNavigate }) {
 
   // Mantém canais pendentes visíveis, mas remove da tela os
   // canais explicitamente desconectados/inativos.
-  const canaisVisiveis = canais.filter(
+  const canaisVisiveis = canaisCombinados.filter(
     (canal) => !canalEstaDesconectado(canal)
   );
 
   // Os indicadores contam somente conexões efetivamente ativas.
-  const canaisConectados = canais.filter(canalEstaConectado);
+  const canaisConectados = canaisCombinados.filter(canalEstaConectado);
 
   const totalWhatsApp = canaisConectados.filter(
     (canal) => identificarTipoCanal(canal) === "whatsapp"
@@ -610,6 +656,11 @@ export default function NumerosConectados({ usuario, onNavigate }) {
             Números e contas registrados no sistema.
           </p>
         </div>
+        <button type="button" style={botaoSecundario}
+          onClick={() => atualizarStatusMeta(false)} disabled={atualizandoStatus}>
+          <RefreshCw size={16} />
+          {atualizandoStatus ? "Atualizando..." : "Atualizar contas"}
+        </button>
       </div>
 
       {carregando ? (
@@ -927,6 +978,11 @@ const tituloSecao = {
 };
 
 const secaoCabecalho = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 12,
+  flexWrap: "wrap",
   margin: "28px 0 15px",
 };
 
