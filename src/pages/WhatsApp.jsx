@@ -293,8 +293,8 @@ function iconeMensagem(tipo) {
 // COMPONENTE PRINCIPAL
 // ==========================================
 
-export default function WhatsApp({ usuario, onNavigate }) {
-  const [canal, setCanal] = useState("todos");
+export default function WhatsApp({ usuario, onNavigate, canalInicial = "todos", tituloPersonalizado }) {
+  const [canal, setCanal] = useState(canalInicial);
   const [departamento, setDepartamento] = useState("todos");
 
   const [busca, setBusca] = useState("");
@@ -884,6 +884,7 @@ async function enviarResposta(event) {
 
             {/* FILTROS DE CANAL */}
 
+            {canalInicial === "todos" ? (
             <div style={abasCanais}>
               {CANAIS.map((item) => (
                 <button
@@ -899,6 +900,11 @@ async function enviarResposta(event) {
                 </button>
               ))}
             </div>
+            ) : (
+              <div style={{ ...abasCanais, color: "#64748b", fontSize: 13, fontWeight: 600 }}>
+                Exibindo somente {canalInicial === "instagram" ? "Instagram Direct" : "Facebook Messenger"}
+              </div>
+            )}
           </div>
 
           {/* CONVERSAS */}
