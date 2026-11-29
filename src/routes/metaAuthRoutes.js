@@ -12,13 +12,21 @@ const router = express.Router();
 
 const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || "v27.0";
 const GRAPH_URL = `https://graph.facebook.com/${GRAPH_VERSION}`;
+const INSTAGRAM_GRAPH_URL = `https://graph.instagram.com/${GRAPH_VERSION}`;
 
 const META_APP_ID = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET_FACEBOOK;
 
+// IDs confirmados no Gerenciador de Negócios do Doutor de Todos.
+// A autorização nunca deve cadastrar a primeira Página retornada pela Meta:
+// somente os ativos abaixo são aceitos.
+const META_BUSINESS_ID = process.env.META_BUSINESS_ID || "2873022919602848";
+const META_TARGET_PAGE_ID = process.env.META_TARGET_PAGE_ID || "104687245201010";
+const META_TARGET_INSTAGRAM_ID = process.env.META_TARGET_INSTAGRAM_ID || "484881474717572";
 const META_INSTAGRAM_CONFIG_ID =
   process.env.META_INSTAGRAM_CONFIG_ID ||
-  process.env.META_LOGIN_CONFIG_ID;
+  process.env.META_LOGIN_CONFIG_ID ||
+  "1621191113050627";
 
 const EMPRESA_ID =
   process.env.DOUTOR_SAUDE_EMPRESA_ID || "doutor-saude-familiar";
@@ -32,6 +40,11 @@ const FACEBOOK_SCOPES = [
   "pages_read_engagement",
   "pages_manage_metadata",
   "pages_messaging",
+].join(",");
+
+const INSTAGRAM_SCOPES = [
+  "instagram_business_basic",
+  "instagram_business_manage_messages",
 ].join(",");
 
 const HTTP_TIMEOUT = 25000;
@@ -90,6 +103,30 @@ async function graphPost(
     }
   );
 
+  return response.data;
+}
+
+async function instagramGraphGet(path, accessToken, params = {}) {
+  const response = await axios.get(
+    `${INSTAGRAM_GRAPH_URL}/${String(path).replace(/^\/+/, "")}`,
+    {
+      params: { ...params, access_token: accessToken },
+      timeout: HTTP_TIMEOUT,
+    }
+  );
+  return response.data;
+}
+
+async function instagramGraphPost(path, accessToken, body = {}) {
+  const response = await axios.post(
+    `${INSTAGRAM_GRAPH_URL}/${String(path).replace(/^\/+/, "")}`,
+    body,
+    {
+      params: { access_token: accessToken },
+      headers: { "Content-Type": "application/json" },
+      timeout: HTTP_TIMEOUT,
+    }
+  );
   return response.data;
 }
 
@@ -505,6 +542,51 @@ async function trocarCodigoFacebook(
   return response.data.access_token;
 }
 
+async function trocarCodigoInstagram(code, redirectUri) {
+  const response = await axios.post(
+    "https://api.instagram.com/oauth/access_token",
+    new URLSearchParams({
+      client_id: META_APP_ID,
+      client_secret: META_APP_SECRET,
+      grant_type: "authorization_code",
+      redirect_uri: redirectUri,
+      code: String(code),
+    }).toString(),
+    {
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      timeout: HTTP_TIMEOUT,
+    }
+  );
+
+  const token = response.data?.access_token;
+  if (!token) throw new Error("A Meta não retornou o token do Instagram.");
+  return token;
+}
+
+async function obterTokenLongaDuracaoInstagram(tokenCurto) {
+  const response = await axios.get(
+    "https://graph.instagram.com/access_token",
+    {
+      params: {
+        grant_type: "ig_exchange_token",
+        client_secret: META_APP_SECRET,
+        access_token: tokenCurto,
+      },
+      timeout: HTTP_TIMEOUT,
+    }
+  );
+  return response.data?.access_token || tokenCurto;
+}
+
+async function obterPerfilInstagram(accessToken) {
+  const perfil = await instagramGraphGet("me", accessToken, {
+    fields: "user_id,username",
+  });
+  const id = perfil.user_id || perfil.id;
+  if (!id) throw new Error("A Meta não retornou o ID da conta Instagram autorizada.");
+  return { id: String(id), username: perfil.username || null };
+}
+
 async function obterTokenLongaDuracaoFacebook(
   tokenCurto
 ) {
@@ -673,29 +755,15 @@ async function encontrarPaginaDaContaInstagram(
   return null;
 }
 
-async function inscreverInstagramWebhook(
-  instagramId,
-  pageId,
-  pageToken
-) {
-  if (!pageId || !pageToken) {
-    throw new Error(
-      "A conta Instagram não possui Página vinculada ou token da Página."
-    );
+async function inscreverInstagramWebhook(instagramId) {
+  // No fluxo Instagram Login, a assinatura dos campos do webhook é feita
+  // no painel do app (Instagram > Webhooks), não pela edge subscribed_apps
+  // da Página. A conexão OAuth é salva e o status fica pendente até a
+  // assinatura ser configurada e verificada no painel da Meta.
+  if (String(instagramId) !== String(META_TARGET_INSTAGRAM_ID)) {
+    throw new Error(`Conta Instagram não autorizada para esta instalação. Esperada: ${META_TARGET_INSTAGRAM_ID}.`);
   }
-
-  const ok = await inscreverPaginaWebhook(
-    pageId,
-    pageToken
-  );
-
-  if (!ok) {
-    throw new Error(
-      `A Meta não confirmou a inscrição do webhook da Página ${pageId}.`
-    );
-  }
-
-  return true;
+  return false;
 }
 
 // ======================================================
@@ -723,36 +791,14 @@ router.get(
         req.usuario
       );
 
-      const url = new URL(
-        `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
-      );
-
-      url.searchParams.set(
-        "client_id",
-        META_APP_ID
-      );
-
-      url.searchParams.set(
-        "config_id",
-        META_INSTAGRAM_CONFIG_ID
-      );
-
-      url.searchParams.set(
-        "redirect_uri",
-        redirectUri
-      );
-
-      url.searchParams.set(
-        "response_type",
-        "code"
-      );
-
-      url.searchParams.set(
-        "override_default_response_type",
-        "true"
-      );
-
+      const url = new URL("https://www.instagram.com/oauth/authorize");
+      url.searchParams.set("client_id", META_APP_ID);
+      url.searchParams.set("redirect_uri", redirectUri);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("scope", INSTAGRAM_SCOPES);
       url.searchParams.set("state", state);
+      url.searchParams.set("enable_fb_login", "0");
+      url.searchParams.set("force_authentication", "1");
 
       return res.json({
         sucesso: true,
@@ -872,163 +918,44 @@ router.get(
       const redirectUri =
         obterRedirectUri("instagram");
 
-      const tokenUsuario =
-        await trocarCodigoFacebook(
-          code,
-          redirectUri
-        );
+      // Instagram Login é um fluxo separado do Facebook Login.
+      // Não procuramos /me/accounts nem exigimos Página vinculada aqui.
+      const tokenCurto = await trocarCodigoInstagram(code, redirectUri);
+      const accessToken = await obterTokenLongaDuracaoInstagram(tokenCurto);
+      const conta = await obterPerfilInstagram(accessToken);
 
-      const paginas =
-        await buscarPaginasFacebook(
-          tokenUsuario
-        );
-
-      let contasAtribuidas =
-        await buscarContasInstagramAtribuidas(
-          tokenUsuario
-        );
-
-      // Fallback: procurar Instagram profissional
-      // diretamente nas Páginas autorizadas.
-
-      if (!contasAtribuidas.length) {
-        for (const pagina of paginas) {
-          if (
-            !pagina?.id ||
-            !pagina?.access_token
-          ) {
-            continue;
-          }
-
-          try {
-            const dadosPagina = await graphGet(
-              String(pagina.id),
-              pagina.access_token,
-              {
-                fields:
-                  "instagram_business_account{id,username},connected_instagram_account{id,username}",
-              }
-            );
-
-            const ig =
-              dadosPagina.instagram_business_account ||
-              dadosPagina.connected_instagram_account;
-
-            if (ig?.id) {
-              contasAtribuidas.push({
-                id: String(ig.id),
-                username: ig.username || null,
-              });
-            }
-          } catch (lookupError) {
-            console.warn(
-              `[Meta Instagram] Não foi possível consultar a conta vinculada à Página ${pagina.id}:`,
-              erroMeta(lookupError)
-            );
-          }
-        }
-      }
-
-      if (!contasAtribuidas.length) {
+      if (String(conta.id) !== String(META_TARGET_INSTAGRAM_ID)) {
         throw new Error(
-          "Nenhuma conta profissional do Instagram foi encontrada nas Páginas autorizadas. Confirme se o Instagram é profissional, está vinculado a uma Página e se o Login Configuration concede as permissões necessárias."
+          `A conta autorizada foi @${conta.username || conta.id} (${conta.id}), mas esta instalação aceita somente @_doutordetodos (${META_TARGET_INSTAGRAM_ID}). Saia da conta errada no Instagram e autorize novamente.`
         );
       }
 
-      let salvas = 0;
-      const falhas = [];
+      await salvarIntegracao({
+        tipo: "instagram",
+        id: conta.id,
+        nome: conta.username ? `@${conta.username}` : "Instagram profissional",
+        username: conta.username,
+        accessToken,
+        pageId: null,
+        pageAccessToken: null,
+        instagramId: conta.id,
+        tokenTipo: "instagram_long_lived_user_access_token",
+        webhookMetodo: "instagram_dashboard_webhooks",
+        webhookInscrito: false,
+        usuarioId: dados.usuarioId,
+        empresaId: dados.empresaId,
+      });
 
-      for (const conta of contasAtribuidas) {
-        if (!conta?.id) continue;
+      await atualizarEstadoWebhook("instagram", conta.id, {
+        webhookInscrito: false,
+        webhookErro: "Pendente: assine o campo messages em Instagram > Webhooks no painel do aplicativo Meta.",
+        webhookMetodo: "instagram_dashboard_webhooks",
+      });
 
-        const vinculo =
-          await encontrarPaginaDaContaInstagram(
-            conta.id,
-            paginas
-          );
-
-        if (!vinculo) {
-          falhas.push(
-            `@${conta.username || conta.id}: não foi encontrada uma Página vinculada com token de acesso.`
-          );
-
-          continue;
-        }
-
-        await salvarIntegracao({
-          tipo: "instagram",
-          id: String(conta.id),
-
-          nome: conta.username
-            ? `@${conta.username}`
-            : "Instagram profissional",
-
-          username:
-            conta.username ||
-            vinculo.instagramUsername,
-
-          accessToken:
-            vinculo.pageAccessToken,
-
-          pageAccessToken:
-            vinculo.pageAccessToken,
-
-          pageId: vinculo.pageId,
-
-          instagramId: String(conta.id),
-          tokenTipo: "page_access_token",
-          webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
-          webhookInscrito: false,
-
-          usuarioId: dados.usuarioId,
-          empresaId: dados.empresaId,
-        });
-
-        try {
-          await inscreverInstagramWebhook(
-            String(conta.id),
-            vinculo.pageId,
-            vinculo.pageAccessToken
-          );
-
-          await atualizarEstadoWebhook("instagram", conta.id, {
-            webhookInscrito: true,
-            webhookErro: null,
-            webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
-            pageId: vinculo.pageId,
-          });
-        } catch (webhookError) {
-          console.error(
-            `[Meta Instagram] Falha ao inscrever webhook @${conta.username || conta.id}:`,
-            erroMeta(webhookError)
-          );
-
-          await atualizarEstadoWebhook("instagram", conta.id, {
-            webhookInscrito: false,
-            webhookErro: erroMeta(webhookError),
-            webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
-            pageId: vinculo.pageId,
-          }).catch((erroAtualizacao) => {
-            console.error(
-              "[Meta Instagram] Não foi possível registrar a falha do webhook:",
-              erroMeta(erroAtualizacao)
-            );
-          });
-
-          falhas.push(
-            `@${conta.username || conta.id}: conta salva, mas a inscrição do webhook falhou: ${erroMeta(webhookError)}`
-          );
-        }
-
-        salvas += 1;
-      }
-
-      if (!salvas) {
-        throw new Error(
-          falhas.join(" | ") ||
-            "Não foi possível salvar uma conta Instagram."
-        );
-      }
+      const salvas = 1;
+      const falhas = [
+        "Conta autorizada. Falta concluir a assinatura do webhook do Instagram no painel da Meta.",
+      ];
 
       const resultado = falhas.length
         ? "instagram_parcial"
@@ -1108,15 +1035,22 @@ router.get(
         );
       }
 
+      const paginaAlvo = paginas.find(
+        (pagina) => String(pagina.id) === String(META_TARGET_PAGE_ID)
+      );
+      if (!paginaAlvo) {
+        const nomes = paginas.map((p) => `${p.name || "Sem nome"} (${p.id})`).join(", ");
+        throw new Error(
+          `A Página correta ${META_TARGET_PAGE_ID} não foi liberada para o perfil conectado. Páginas retornadas: ${nomes || "nenhuma"}. Entre com o Facebook que administra Doutor de Todos e conceda acesso à Página correta.`
+        );
+      }
+
       let salvas = 0;
       const falhas = [];
 
-      for (const pagina of paginas) {
-        if (
-          !pagina?.id ||
-          !pagina?.access_token
-        ) {
-          continue;
+      for (const pagina of [paginaAlvo]) {
+        if (!pagina?.id || !pagina?.access_token) {
+          throw new Error(`A Página ${META_TARGET_PAGE_ID} foi encontrada, mas a Meta não forneceu o token de acesso dela.`);
         }
 
         await salvarIntegracao({
@@ -1368,19 +1302,22 @@ router.post(
                 contaId
             );
 
-      const response = await graphPost(
-        `${contaRemetente}/messages`,
-        integracao.pageAccessToken ||
-          integracao.accessToken,
-        {
-          recipient: {
-            id: destinatario,
-          },
-          message: {
-            text: mensagemTexto,
-          },
-        }
-      );
+      const corpoMensagem = {
+        recipient: { id: destinatario },
+        message: { text: mensagemTexto },
+      };
+
+      const response = canal === "instagram"
+        ? await instagramGraphPost(
+            `${contaRemetente}/messages`,
+            integracao.accessToken,
+            corpoMensagem
+          )
+        : await graphPost(
+            `${contaRemetente}/messages`,
+            integracao.pageAccessToken || integracao.accessToken,
+            corpoMensagem
+          );
 
       const messageId =
         response?.message_id ||
