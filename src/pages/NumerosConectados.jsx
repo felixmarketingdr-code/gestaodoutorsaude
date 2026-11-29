@@ -168,22 +168,33 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     return () => cancelar();
   }, [usuario?.uid]);
 
-  // Exibe o resultado do retorno da Meta e remove apenas o parâmetro da URL.
-  // Não apaga tokens, canais, conversas ou mensagens.
+  // Processa o retorno OAuth. O backend deve redirecionar para
+  // /whatsapp/numeros?meta=instagram_conectado (ou facebook_conectado).
+  // Se esta tela for montada em outra rota, força a rota canônica preservando o resultado.
   useEffect(() => {
     const parametros = new URLSearchParams(window.location.search);
     const resultado = parametros.get("meta");
 
+    if (!resultado) return;
+
+    const rotaNumeros = "/whatsapp/numeros";
+
+    if (window.location.pathname !== rotaNumeros) {
+      const query = parametros.toString();
+      window.location.replace(`${rotaNumeros}${query ? `?${query}` : ""}`);
+      return;
+    }
+
     const mensagens = {
-      instagram_conectado: "Direct do Instagram autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
-      instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser conferida no painel da Meta.",
-      instagram_erro: "A Meta não concluiu a conexão do Instagram. Tente autorizar novamente.",
-      facebook_conectado: "Messenger da Página do Facebook autorizado. A conta aparecerá como conectada assim que a sincronização do Firestore atualizar.",
-      facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook das Páginas no painel da Meta.",
-      facebook_erro: "A Meta não concluiu a conexão do Facebook. Tente autorizar novamente.",
+      instagram_conectado: "Instagram autorizado pela Meta. Aguardando confirmação do canal no Firestore.",
+      instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser concluída.",
+      instagram_erro: "A Meta não concluiu a conexão do Instagram. Verifique os logs do backend.",
+      facebook_conectado: "Facebook autorizado pela Meta. Aguardando confirmação da Página no Firestore.",
+      facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook da Página.",
+      facebook_erro: "A Meta não concluiu a conexão do Facebook. Verifique os logs do backend.",
     };
 
-    if (resultado && mensagens[resultado]) {
+    if (mensagens[resultado]) {
       if (resultado.endsWith("_conectado") || resultado.endsWith("_parcial")) {
         setSucesso(mensagens[resultado]);
         setErro("");
@@ -191,13 +202,35 @@ export default function NumerosConectados({ usuario, onNavigate }) {
         setErro(mensagens[resultado]);
         setSucesso("");
       }
-
-      parametros.delete("meta");
-      const novaQuery = parametros.toString();
-      const novaUrl = `${window.location.pathname}${novaQuery ? `?${novaQuery}` : ""}${window.location.hash}`;
-      window.history.replaceState({}, document.title, novaUrl);
     }
+
+    // Remove somente o parâmetro OAuth depois de processá-lo.
+    // A assinatura onSnapshot continua ativa e atualiza os canais em tempo real.
+    parametros.delete("meta");
+    const novaQuery = parametros.toString();
+    const novaUrl = `${rotaNumeros}${novaQuery ? `?${novaQuery}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, document.title, novaUrl);
   }, []);
+
+  // Confirma visualmente a conexão somente quando o canal correto
+  // realmente aparece como conectado no Firestore.
+  useEffect(() => {
+    const conectadoInstagram = canais.some(
+      (canal) => identificarTipoCanal(canal) === "instagram" &&
+        canalEstaConectado(canal) &&
+        String(canal.instagramId || canal.metaId || canal.id).includes("484881474717572")
+    );
+
+    const conectadoFacebook = canais.some(
+      (canal) => identificarTipoCanal(canal) === "facebook" &&
+        canalEstaConectado(canal) &&
+        String(canal.pageId || canal.metaId || canal.id).includes("104687245201010")
+    );
+
+    if (conectadoInstagram || conectadoFacebook) {
+      setErro("");
+    }
+  }, [canais]);
 
   function abrirModal(tipo) {
     setTipoNovo(tipo);
