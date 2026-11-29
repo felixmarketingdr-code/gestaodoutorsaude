@@ -72,6 +72,7 @@ function identificarTipoCanal(canal) {
     normalizarTipoCanal(canal?.provedor) ||
     normalizarTipoCanal(canal?.plataforma) ||
     normalizarTipoCanal(canal?.tipoCanal) ||
+    normalizarTipoCanal(canal?.id) ||
     (canal?.sessaoId || canal?.telefone || canal?.phoneNumberId || canal?.whatsappBusinessAccountId ? "whatsapp" : "")
   );
 }
@@ -147,20 +148,15 @@ export default function NumerosConectados({ usuario, onNavigate }) {
           id: item.id,
           ...item.data(),
         }));
-
         setCanais(lista);
         setCarregando(false);
         setErro("");
       },
       (error) => {
-        console.error("Erro ao carregar canais:", error);
-
-        setErro(
-          error.code === "permission-denied"
-            ? "Você não tem permissão para consultar os canais."
-            : "Não foi possível carregar os canais conectados."
-        );
-
+        console.error("Erro ao carregar atendimento_canais:", error);
+        setErro(error.code === "permission-denied"
+          ? "Sem permissão para consultar os canais. Verifique as regras de leitura da coleção atendimento_canais."
+          : "Não foi possível carregar os canais conectados.");
         setCarregando(false);
       }
     );
@@ -186,10 +182,10 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     }
 
     const mensagens = {
-      instagram_conectado: "Instagram autorizado pela Meta. Aguardando confirmação do canal no Firestore.",
+      instagram_conectado: "Instagram autorizado pela Meta. A conexão será exibida assim que o registro OAuth for recebido do Firestore.",
       instagram_parcial: "Instagram autorizado, mas a inscrição do webhook precisa ser concluída.",
       instagram_erro: "A Meta não concluiu a conexão do Instagram. Verifique os logs do backend.",
-      facebook_conectado: "Facebook autorizado pela Meta. Aguardando confirmação da Página no Firestore.",
+      facebook_conectado: "Facebook autorizado pela Meta. A conexão será exibida assim que o registro OAuth for recebido do Firestore.",
       facebook_parcial: "Facebook autorizado parcialmente. Confira a inscrição do webhook da Página.",
       facebook_erro: "A Meta não concluiu a conexão do Facebook. Verifique os logs do backend.",
     };
@@ -218,13 +214,13 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     const conectadoInstagram = canais.some(
       (canal) => identificarTipoCanal(canal) === "instagram" &&
         canalEstaConectado(canal) &&
-        String(canal.instagramId || canal.metaId || canal.id).includes("484881474717572")
+        String(canal.instagramId || canal.metaId || canal.id).replace(/^instagram_/, "") === "484881474717572"
     );
 
     const conectadoFacebook = canais.some(
       (canal) => identificarTipoCanal(canal) === "facebook" &&
         canalEstaConectado(canal) &&
-        String(canal.pageId || canal.metaId || canal.id).includes("104687245201010")
+        String(canal.pageId || canal.metaId || canal.id).replace(/^facebook_/, "") === "104687245201010"
     );
 
     if (conectadoInstagram || conectadoFacebook) {
@@ -684,6 +680,10 @@ export default function NumerosConectados({ usuario, onNavigate }) {
                 <Building2 size={15} />
                 {nomeDepartamento(canal.departamento)}
               </div>
+
+              {(tipoCanal === "instagram" || tipoCanal === "facebook") && canalEstaConectado(canal) && canal.webhookInscrito !== true && (
+                <p style={observacao}>Conta autorizada. Webhook pendente: {canal.webhookErro || "aguardando configuração/validação na Meta"}</p>
+              )}
 
               {(ehWhatsAppQr || tipoCanal === "instagram" || tipoCanal === "facebook") &&
                 canal.status !== "desconectado" &&
