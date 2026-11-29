@@ -55,6 +55,12 @@ const metaWebhookRoutes = require(
 
 const app = express();
 
+// O Render termina TLS no proxy e encaminha a requisição ao Node.
+// Esta configuração também permite que express-rate-limit identifique
+// corretamente o IP original sem gerar erro de proxy não confiável.
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
 const PORT = Number(process.env.PORT || 3001);
 
 // ========================================
@@ -86,6 +92,7 @@ const origensConfiguradas = [
   "http://localhost:5174",
   ...separarOrigens(process.env.FRONTEND_URL),
   ...separarOrigens(process.env.FRONTEND_URLS),
+  ...separarOrigens(process.env.CLIENT_URL),
 ];
 
 const origensPermitidas = [
@@ -150,7 +157,11 @@ const corsOptions = {
     "Content-Type",
     "Authorization",
     "Accept",
+    "X-Requested-With",
   ],
+
+  // Não habilite credentials sem necessidade. Se o frontend usar cookies,
+  // configure origin explícita e credentials: true nos dois lados.
 
   optionsSuccessStatus: 204,
 };
@@ -193,9 +204,10 @@ app.use(
 
 app.use(
   express.json({
-    limit: "1mb",
-
+    limit: "2mb",
     verify: (req, res, buffer) => {
+      // A validação X-Hub-Signature-256 exige os bytes originais,
+      // antes de o Express transformar o JSON em objeto.
       req.rawBody = Buffer.from(buffer);
     },
   })
@@ -313,6 +325,9 @@ app.get("/api/health", (req, res) => {
     ambiente:
       process.env.NODE_ENV || "development",
 
+    servico: "api",
+    plataforma: process.env.RENDER ? "render" : "outro",
+
     configuracao: {
       whatsappCloudApi:
         Boolean(process.env.WHATSAPP_ACCESS_TOKEN) &&
@@ -332,7 +347,10 @@ app.get("/api/health", (req, res) => {
 
       metaWebhook:
         Boolean(process.env.META_VERIFY_TOKEN) &&
-        Boolean(process.env.META_APP_SECRET_FACEBOOK),
+        Boolean(
+          process.env.META_APP_SECRET_FACEBOOK ||
+          process.env.META_APP_SECRET
+        ),
     },
 
     data: new Date().toISOString(),
@@ -388,7 +406,7 @@ app.use((error, req, res, next) => {
 // INICIALIZAÇÃO
 // ========================================
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   console.log("====================================");
   console.log("GESTÃO DOUTOR SAÚDE");
   console.log("====================================");
@@ -487,3 +505,31 @@ app.listen(PORT, () => {
 
   console.log("====================================");
 });
+
+
+/* ========================================
+   ENCERRAMENTO CONTROLADO (RENDER)
+======================================== */
+
+function encerrarServidor(sinal) {
+  console.log(`[SERVER] ${sinal} recebido. Encerrando servidor...`);
+
+  server.close((erro) => {
+    if (erro) {
+      console.error("[SERVER] Erro ao encerrar:", erro);
+      process.exit(1);
+    }
+
+    console.log("[SERVER] Servidor encerrado corretamente.");
+    process.exit(0);
+  });
+
+  // Evita que conexões penduradas impeçam o encerramento indefinidamente.
+  setTimeout(() => {
+    console.error("[SERVER] Encerramento forçado por timeout.");
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on("SIGTERM", () => encerrarServidor("SIGTERM"));
+process.on("SIGINT", () => encerrarServidor("SIGINT"));

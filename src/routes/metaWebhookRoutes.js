@@ -1,26 +1,31 @@
 const express = require("express");
 const crypto = require("crypto");
 
-const {
-  db,
-  Timestamp,
-} = require("../config/firebaseAdmin");
+const { db, Timestamp } = require("../config/firebaseAdmin");
 
 const router = express.Router();
+
+// IMPORTANTE: server.js deve preservar o corpo bruto ANTES do JSON parser:
+// app.use(express.json({ verify: (req, res, buf) => { req.rawBody = Buffer.from(buf); } }));
+// Monte este router em /api/webhooks/meta. A assinatura HMAC depende dos bytes originais.
 
 // ======================================================
 // CONFIGURAÇÕES
 // ======================================================
 
-const META_APP_SECRET_FACEBOOK =
-  process.env.META_APP_SECRET_FACEBOOK;
+// O webhook valida a assinatura com o App Secret da aplicação Meta
+// (Configurações do app > Básico). Não use o token de acesso da conta.
+const META_APP_SECRET =
+  process.env.META_APP_SECRET_FACEBOOK ||
+  process.env.META_APP_SECRET;
 
-const META_VERIFY_TOKEN =
-  process.env.META_VERIFY_TOKEN;
-
+const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN;
 const EMPRESA_ID =
-  process.env.DOUTOR_SAUDE_EMPRESA_ID ||
-  "doutor-saude-familiar";
+  process.env.DOUTOR_SAUDE_EMPRESA_ID || "doutor-saude-familiar";
+
+const COLECAO_CONVERSAS = "atendimento_conversas";
+const COLECAO_TOKENS = "integracoes_meta_tokens";
+const LIMITE_LOTE_FIRESTORE = 450;
 
 // ======================================================
 // FUNÇÕES AUXILIARES
@@ -33,27 +38,16 @@ function normalizarIdentificador(valor) {
 }
 
 function converterTimestampMeta(valor) {
-  let timestamp = Number(valor);
-
-  if (!Number.isFinite(timestamp) || timestamp <= 0) {
-    return Timestamp.now();
-  }
-
-  // A Meta normalmente envia milissegundos.
-  // Se vier em segundos, converte para milissegundos.
-
-  if (timestamp < 1000000000000) {
-    timestamp *= 1000;
-  }
-
-  return Timestamp.fromMillis(timestamp);
+  const numero = Number(valor);
+  if (!Number.isFinite(numero) || numero <= 0) return Timestamp.now();
+  // Eventos de mensagens normalmente chegam em milissegundos.
+  return Timestamp.fromMillis(
+    numero < 1000000000000 ? numero * 1000 : numero
+  );
 }
 
 function gerarIdMensagem(messageId) {
-  if (!messageId) {
-    return crypto.randomUUID();
-  }
-
+  if (!messageId) return crypto.randomUUID();
   return crypto
     .createHash("sha256")
     .update(String(messageId))
@@ -62,43 +56,43 @@ function gerarIdMensagem(messageId) {
 
 function obterDataEmMillis(valor) {
   if (!valor) return 0;
-
-  if (typeof valor.toMillis === "function") {
-    return valor.toMillis();
-  }
-
-  if (valor instanceof Date) {
-    return valor.getTime();
-  }
-
+  if (typeof valor.toMillis === "function") return valor.toMillis();
+  if (valor instanceof Date) return valor.getTime();
   return 0;
 }
 
+function textoSeguro(valor, fallback = "") {
+  if (typeof valor === "string") return valor.trim() || fallback;
+  if (valor === null || valor === undefined) return fallback;
+  return String(valor);
+}
+
+function extrairNomeContato(evento, conversaAtual = {}) {
+  return (
+    textoSeguro(evento.sender?.name) ||
+    textoSeguro(evento.sender?.username) ||
+    textoSeguro(evento.sender?.first_name) ||
+    textoSeguro(conversaAtual.contatoNome) ||
+    null
+  );
+}
+
 // ======================================================
-// VALIDAR ASSINATURA DA META
+// VALIDAR ASSINATURA X-HUB-SIGNATURE-256
 // ======================================================
 
 function validarAssinaturaMeta(req) {
-  if (
-    !META_APP_SECRET_FACEBOOK ||
-    !Buffer.isBuffer(req.rawBody)
-  ) {
+  if (!META_APP_SECRET || !Buffer.isBuffer(req.rawBody)) {
     console.error(
-      "[Meta Webhook] App Secret ou corpo original ausente."
+      "[Meta Webhook] META_APP_SECRET ausente ou req.rawBody não configurado."
     );
-
     return false;
   }
 
-  const assinatura =
-    req.headers["x-hub-signature-256"];
+  const assinatura = req.headers["x-hub-signature-256"];
+  if (typeof assinatura !== "string") return false;
 
-  if (!assinatura) {
-    return false;
-  }
-
-  const partes = String(assinatura).split("=");
-
+  const partes = assinatura.split("=");
   if (
     partes.length !== 2 ||
     partes[0] !== "sha256" ||
@@ -107,24 +101,15 @@ function validarAssinaturaMeta(req) {
     return false;
   }
 
-  const assinaturaRecebida =
-    Buffer.from(partes[1], "hex");
-
-  const assinaturaEsperada = crypto
-    .createHmac("sha256", META_APP_SECRET_FACEBOOK)
+  const recebida = Buffer.from(partes[1], "hex");
+  const esperada = crypto
+    .createHmac("sha256", META_APP_SECRET)
     .update(req.rawBody)
     .digest();
 
-  if (
-    assinaturaRecebida.length !==
-    assinaturaEsperada.length
-  ) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(
-    assinaturaRecebida,
-    assinaturaEsperada
+  return (
+    recebida.length === esperada.length &&
+    crypto.timingSafeEqual(recebida, esperada)
   );
 }
 
@@ -144,19 +129,11 @@ router.get("/", (req, res) => {
     token === META_VERIFY_TOKEN &&
     desafio !== undefined
   ) {
-    console.log(
-      "[Meta Webhook] Verificação concluída com sucesso."
-    );
-
-    return res
-      .status(200)
-      .send(String(desafio));
+    console.log("[Meta Webhook] Verificação concluída.");
+    return res.status(200).type("text/plain").send(String(desafio));
   }
 
-  console.warn(
-    "[Meta Webhook] Tentativa de verificação recusada."
-  );
-
+  console.warn("[Meta Webhook] Verificação recusada.");
   return res.sendStatus(403);
 });
 
@@ -165,408 +142,265 @@ router.get("/", (req, res) => {
 // ======================================================
 
 async function localizarIntegracao(canal, contaId) {
-  if (!canal || !contaId) {
-    return null;
-  }
+  if (!canal || !contaId) return null;
 
-  const documentoId = `${canal}_${contaId}`;
-
-  const referencia = db
-    .collection("integracoes_meta_tokens")
-    .doc(documentoId);
-
-  const snapshot = await referencia.get();
+  const id = String(contaId);
+  const docId = `${canal}_${id}`;
+  const snapshot = await db.collection(COLECAO_TOKENS).doc(docId).get();
 
   if (snapshot.exists) {
     const dados = snapshot.data() || {};
-
     if (
       dados.tipo !== canal ||
+      dados.ativo === false ||
+      dados.status === "desconectado" ||
       !dados.accessToken
     ) {
       return null;
     }
 
-    return {
-      id: snapshot.id,
-      ...dados,
-      empresaId: EMPRESA_ID,
-    };
+    return { id: snapshot.id, ...dados, empresaId: EMPRESA_ID };
   }
 
-  // Busca alternativa para Instagram profissional,
-  // caso a conta esteja vinculada por outro identificador.
+  // Compatibilidade com registros antigos que guardavam o ID em outro campo.
+  const campo = canal === "instagram" ? "instagramId" : "pageId";
+  const consulta = await db
+    .collection(COLECAO_TOKENS)
+    .where(campo, "==", id)
+    .where("tipo", "==", canal)
+    .limit(1)
+    .get();
 
-  if (canal === "instagram") {
-    const consulta = await db
-      .collection("integracoes_meta_tokens")
-      .where("instagramId", "==", String(contaId))
-      .where("tipo", "==", "instagram")
-      .limit(1)
-      .get();
+  if (consulta.empty) return null;
+  const documento = consulta.docs[0];
+  const dados = documento.data() || {};
 
-    if (!consulta.empty) {
-      const documento = consulta.docs[0];
-      const dados = documento.data() || {};
-
-      if (!dados.accessToken) {
-        return null;
-      }
-
-      return {
-        id: documento.id,
-        ...dados,
-        empresaId: EMPRESA_ID,
-      };
-    }
-
-    const consultaPagina = await db
-      .collection("integracoes_meta_tokens")
-      .where("pageId", "==", String(contaId))
-      .where("tipo", "==", "instagram")
-      .limit(1)
-      .get();
-
-    if (!consultaPagina.empty) {
-      const documento = consultaPagina.docs[0];
-      const dados = documento.data() || {};
-
-      if (!dados.accessToken) {
-        return null;
-      }
-
-      return {
-        id: documento.id,
-        ...dados,
-        empresaId: EMPRESA_ID,
-      };
-    }
+  if (
+    dados.ativo === false ||
+    dados.status === "desconectado" ||
+    !dados.accessToken
+  ) {
+    return null;
   }
 
-  return null;
+  return { id: documento.id, ...dados, empresaId: EMPRESA_ID };
 }
 
 // ======================================================
-// IDENTIFICAR TIPO DE MENSAGEM
+// NORMALIZAR EVENTOS DE MENSAGEM
 // ======================================================
 
-function identificarTipoMensagem(mensagem) {
-  if (mensagem?.attachments?.length) {
-    const tipo = mensagem.attachments[0]?.type;
+function identificarTipoMensagem(mensagem = {}) {
+  if (mensagem.reaction) return "reaction";
+  if (mensagem.sticker_id) return "sticker";
 
-    const equivalencias = {
+  const anexo = mensagem.attachments?.[0];
+  if (anexo) {
+    const tipo = String(anexo.type || "").toLowerCase();
+    const mapa = {
       image: "image",
       video: "video",
       audio: "audio",
       file: "document",
-      location: "location",
       fallback: "document",
+      ig_reel: "video",
+      reel: "video",
+      location: "location",
+      template: "document",
     };
-
-    return equivalencias[tipo] || "document";
+    return mapa[tipo] || "document";
   }
 
-  if (mensagem?.sticker_id) {
-    return "sticker";
-  }
-
-  if (mensagem?.reaction) {
-    return "reaction";
-  }
-
-  if (mensagem?.quick_reply) {
-    return "text";
-  }
-
+  if (mensagem.is_unsupported) return "unsupported";
   return "text";
 }
 
-// ======================================================
-// OBTER TEXTO DA MENSAGEM
-// ======================================================
-
-function obterTextoMensagem(mensagem) {
-  if (mensagem?.text) {
-    return mensagem.text;
+function obterTextoMensagem(mensagem = {}) {
+  if (typeof mensagem.text === "string" && mensagem.text.trim()) {
+    return mensagem.text.trim();
   }
-
-  if (mensagem?.quick_reply?.payload) {
-    return mensagem.quick_reply.payload;
+  if (mensagem.quick_reply?.payload) {
+    return String(mensagem.quick_reply.payload);
   }
+  if (mensagem.reaction) {
+    const emoji = mensagem.reaction.emoji || "";
+    return emoji ? `Reação: ${emoji}` : "Reação recebida";
+  }
+  if (mensagem.sticker_id) return "Figurinha recebida";
+  if (mensagem.is_unsupported) return "Mensagem não suportada pela integração";
 
-  if (mensagem?.attachments?.length) {
-    const anexo = mensagem.attachments[0];
-
+  const anexo = mensagem.attachments?.[0];
+  if (anexo) {
     const nomes = {
       image: "Imagem recebida",
       video: "Vídeo recebido",
       audio: "Áudio recebido",
       file: "Documento recebido",
-      location: "Localização recebida",
       fallback: "Arquivo recebido",
+      ig_reel: "Reel recebido",
+      reel: "Reel recebido",
+      location: "Localização recebida",
     };
-
     return nomes[anexo.type] || "Anexo recebido";
-  }
-
-  if (mensagem?.sticker_id) {
-    return "Figurinha recebida";
-  }
-
-  if (mensagem?.reaction) {
-    return "Reação recebida";
   }
 
   return "Mensagem recebida";
 }
 
-// ======================================================
-// IDENTIFICAR CONTATO DO EVENTO
-// ======================================================
-
-function obterContatoId(evento) {
+function obterContatoId(evento = {}) {
   const mensagem = evento.message || {};
 
-  const ehEco = mensagem.is_echo === true;
-
-  // Mensagem recebida:
-  // o contato é o remetente.
-  //
-  // Eco de mensagem enviada:
-  // o contato é o destinatário.
-  //
-  // Eventos de leitura:
-  // o contato que leu é identificado pelo sender.
-
-  if (evento.read) {
-    return evento.sender?.id || null;
+  // Em delivery/read, o evento é emitido pela conta comercial:
+  // o contato da conversa é o recipient.
+  if (evento.read || evento.delivery) {
+    return evento.recipient?.id || evento.sender?.id || null;
   }
 
-  if (evento.delivery) {
-    return evento.recipient?.id || null;
+  // Mensagens ecoadas foram enviadas pela própria conta comercial.
+  if (mensagem.is_echo === true) {
+    return evento.recipient?.id || evento.sender?.id || null;
   }
 
-  return ehEco
-    ? evento.recipient?.id || null
-    : evento.sender?.id || null;
+  // Mensagens recebidas e postbacks: o contato é o sender.
+  return evento.sender?.id || evento.recipient?.id || null;
+}
+
+function obterDirecao(evento = {}) {
+  return evento.message?.is_echo === true ? "enviada" : "recebida";
+}
+
+function criarConversaId(canal, contaId, contatoId) {
+  return [
+    canal,
+    EMPRESA_ID,
+    normalizarIdentificador(contaId),
+    normalizarIdentificador(contatoId),
+  ].join("_");
 }
 
 // ======================================================
-// GRAVAR MENSAGEM E CONVERSA
+// GRAVAR MENSAGEM E SINCRONIZAR CONVERSA
 // ======================================================
 
-async function gravarMensagem({
-  canal,
-  contaId,
-  integracao,
-  evento,
-}) {
+async function gravarMensagem({ canal, contaId, integracao, evento }) {
   const mensagem = evento.message;
-
   const contatoId = obterContatoId(evento);
 
   if (!mensagem || !contatoId) {
-    console.warn(
-      "[Meta Webhook] Mensagem sem conteúdo ou contato identificado."
-    );
-
+    console.warn("[Meta Webhook] Mensagem ignorada: contato ou conteúdo ausente.");
     return;
   }
-
-  const ehEco = mensagem.is_echo === true;
 
   if (!integracao?.accessToken) {
-    console.error(
-      "[Meta Webhook] Integração sem token:",
-      integracao?.id
-    );
-
+    console.error("[Meta Webhook] Integração sem accessToken:", integracao?.id);
     return;
   }
 
-  const empresaId = EMPRESA_ID;
-
+  // Eventos de mensagem de política/entrega que não representam conteúdo
+  // conversacional não devem criar uma conversa vazia.
   const tipo = identificarTipoMensagem(mensagem);
   const texto = obterTextoMensagem(mensagem);
-
-  const dataMensagem = converterTimestampMeta(
-    evento.timestamp
-  );
-
-  const identificadorSeguro =
-    normalizarIdentificador(contatoId);
-
-  // Cada conversa fica vinculada a:
-  // canal + empresa + conta + contato.
-
-  const conversaId = [
-    canal,
-    empresaId,
-    contaId,
-    identificadorSeguro,
-  ].join("_");
-
-  const conversaRef = db
-    .collection("atendimento_conversas")
-    .doc(conversaId);
-
-  const mensagemIdOriginal = mensagem.mid || null;
-
-  const messageDocumentId =
-    gerarIdMensagem(mensagemIdOriginal);
-
+  const direcao = obterDirecao(evento);
+  const dataMensagem = converterTimestampMeta(evento.timestamp);
+  const conversaId = criarConversaId(canal, contaId, contatoId);
+  const conversaRef = db.collection(COLECAO_CONVERSAS).doc(conversaId);
+  const messageIdOriginal = mensagem.mid || mensagem.id || null;
   const mensagemRef = conversaRef
     .collection("mensagens")
-    .doc(messageDocumentId);
+    .doc(gerarIdMensagem(messageIdOriginal));
 
-  const tipoConta =
-    canal === "instagram"
-      ? "instagramId"
-      : "pageId";
-
-  const dadosMensagem = {
-    canal,
-    empresaId,
-
-    texto,
-    conteudo: texto,
-    tipo,
-
-    direcao: ehEco
-      ? "enviada"
-      : "recebida",
-
-    contatoId,
-    metaContaId: contaId,
-
-    metaMessageId: mensagemIdOriginal,
-
-    anexo: mensagem.attachments?.[0] || null,
-    anexos: mensagem.attachments || [],
-
-    criadoEm: dataMensagem,
-
-    status: ehEco
-      ? "enviada"
-      : "recebida",
-  };
-
-  const dadosConversa = {
-    canal,
-    empresaId,
-    contatoId,
-
-    contatoNome:
-      evento.sender?.name ||
-      evento.sender?.username ||
-      null,
-
-    metaContaId: contaId,
-
-    [tipoConta]: contaId,
-
-    metaTokenId: integracao.id,
-
-    pageId: integracao.pageId || null,
-    instagramId: integracao.instagramId || null,
-
-    ultimaMensagem: texto,
-
-    ultimaDirecao: ehEco
-      ? "enviada"
-      : "recebida",
-
-    atualizadoEm: dataMensagem,
-
-    status: "aberta",
-
-    departamento: "atendimento",
-  };
-
-  // Evita duplicidade e impede que um evento antigo
-  // substitua a última mensagem mais recente.
+  const tipoConta = canal === "instagram" ? "instagramId" : "pageId";
+  const agora = Timestamp.now();
 
   await db.runTransaction(async (transaction) => {
-    const mensagemExistente =
-      await transaction.get(mensagemRef);
+    const [mensagemSnapshot, conversaSnapshot] = await Promise.all([
+      transaction.get(mensagemRef),
+      transaction.get(conversaRef),
+    ]);
 
-    if (mensagemExistente.exists) {
-      return;
-    }
+    // A Meta pode reenviar o mesmo webhook. O MID garante idempotência.
+    if (mensagemSnapshot.exists) return;
 
-    const conversaSnapshot =
-      await transaction.get(conversaRef);
+    const conversaAtual = conversaSnapshot.exists
+      ? conversaSnapshot.data() || {}
+      : {};
 
-    const conversaAtual =
-      conversaSnapshot.exists
-        ? conversaSnapshot.data() || {}
-        : {};
+    const dadosMensagem = {
+      canal,
+      empresaId: EMPRESA_ID,
+      texto,
+      conteudo: texto,
+      tipo,
+      direcao,
+      contatoId: String(contatoId),
+      metaContaId: String(contaId),
+      metaMessageId: messageIdOriginal ? String(messageIdOriginal) : null,
+      anexo: mensagem.attachments?.[0] || null,
+      anexos: Array.isArray(mensagem.attachments) ? mensagem.attachments : [],
+      stickerId: mensagem.sticker_id || null,
+      reaction: mensagem.reaction || null,
+      replyTo: mensagem.reply_to || null,
+      referral: evento.referral || mensagem.referral || null,
+      criadoEm: dataMensagem,
+      recebidoEm: agora,
+      status: direcao === "enviada" ? "enviada" : "recebida",
+      origem: "meta_webhook",
+    };
 
-    const ultimaAtualizacao = obterDataEmMillis(
-      conversaAtual.atualizadoEm
-    );
+    transaction.set(mensagemRef, dadosMensagem);
 
+    const dadosBase = {
+      canal,
+      tipoCanal: canal,
+      plataforma: canal,
+      origem: "meta",
+      empresaId: EMPRESA_ID,
+      contatoId: String(contatoId),
+      metaContaId: String(contaId),
+      [tipoConta]: String(contaId),
+      metaTokenId: integracao.id,
+      pageId: integracao.pageId || (canal === "facebook" ? String(contaId) : null),
+      instagramId: integracao.instagramId || (canal === "instagram" ? String(contaId) : null),
+      contatoNome: extrairNomeContato(evento, conversaAtual),
+    };
+
+    const ultimaAtualizacao = obterDataEmMillis(conversaAtual.atualizadoEm);
     const dataEvento = dataMensagem.toMillis();
 
-    transaction.set(
-      mensagemRef,
-      dadosMensagem
-    );
-
-    if (
-      !conversaSnapshot.exists ||
-      dataEvento >= ultimaAtualizacao
-    ) {
-      transaction.set(
-        conversaRef,
-        dadosConversa,
-        { merge: true }
-      );
-    } else {
+    if (!conversaSnapshot.exists || dataEvento >= ultimaAtualizacao) {
       transaction.set(
         conversaRef,
         {
-          canal,
-          empresaId,
-          contatoId,
-          metaContaId: contaId,
-          [tipoConta]: contaId,
-          metaTokenId: integracao.id,
+          ...dadosBase,
+          ultimaMensagem: texto,
+          ultimaDirecao: direcao,
+          ultimaMensagemEm: dataMensagem,
+          atualizadoEm: dataMensagem,
+          status: conversaAtual.status || "aberta",
+          departamento: conversaAtual.departamento || "atendimento",
+          criadaEm: conversaAtual.criadaEm || agora,
+          ultimaMensagemMetaId: messageIdOriginal ? String(messageIdOriginal) : null,
         },
         { merge: true }
       );
+    } else {
+      // Evento atrasado: registra a mensagem sem regredir a última mensagem.
+      transaction.set(conversaRef, dadosBase, { merge: true });
     }
   });
 
   console.log(
-    `[Meta Webhook] ${canal} - mensagem ${
-      ehEco ? "enviada" : "recebida"
-    } - conversa ${conversaId}`
+    `[Meta Webhook] ${canal}: mensagem ${direcao}; conversa ${conversaId}`
   );
 }
 
 // ======================================================
-// ATUALIZAR STATUS POR ID DA MENSAGEM
+// ATUALIZAR STATUS POR MID
 // ======================================================
 
-async function atualizarStatusMensagem({
-  messageIds,
-  status,
-}) {
-  if (
-    !Array.isArray(messageIds) ||
-    !messageIds.length
-  ) {
-    return;
-  }
-
-  const statusPermitidos = [
-    "delivered",
-    "read",
-    "failed",
-  ];
-
-  if (!statusPermitidos.includes(status)) {
+async function atualizarStatusMensagem({ messageIds, status }) {
+  const permitidos = ["sent", "delivered", "read", "failed"];
+  if (!Array.isArray(messageIds) || !messageIds.length || !permitidos.includes(status)) {
     return;
   }
 
@@ -575,184 +409,111 @@ async function atualizarStatusMensagem({
 
     const consulta = await db
       .collectionGroup("mensagens")
-      .where("metaMessageId", "==", messageId)
-      .limit(20)
+      .where("metaMessageId", "==", String(messageId))
+      .limit(100)
       .get();
 
-    if (consulta.empty) {
-      continue;
+    if (consulta.empty) continue;
+
+    // Firestore permite até 500 operações por batch; usamos margem de segurança.
+    for (let inicio = 0; inicio < consulta.docs.length; inicio += LIMITE_LOTE_FIRESTORE) {
+      const batch = db.batch();
+      const grupo = consulta.docs.slice(inicio, inicio + LIMITE_LOTE_FIRESTORE);
+      for (const documento of grupo) {
+        batch.set(
+          documento.ref,
+          { status, statusAtualizadoEm: Timestamp.now() },
+          { merge: true }
+        );
+      }
+      await batch.commit();
     }
-
-    const batch = db.batch();
-
-    for (const documento of consulta.docs) {
-      batch.set(
-        documento.ref,
-        {
-          status,
-          statusAtualizadoEm: Timestamp.now(),
-        },
-        { merge: true }
-      );
-    }
-
-    await batch.commit();
-
-    console.log(
-      `[Meta Webhook] Status atualizado: ${status}`
-    );
   }
 }
 
 // ======================================================
-// ATUALIZAR STATUS DE LEITURA POR WATERMARK
+// ATUALIZAR LEITURA POR WATERMARK
 // ======================================================
 
-async function atualizarLeituraPorWatermark({
+async function atualizarStatusPorWatermark({
   canal,
   contaId,
   contatoId,
   watermark,
+  status,
 }) {
   if (
     !canal ||
     !contaId ||
     !contatoId ||
-    !watermark
+    !watermark ||
+    !["delivered", "read"].includes(status)
   ) {
     return;
   }
 
-  const dataLimite = converterTimestampMeta(watermark);
-
-  const identificadorSeguro =
-    normalizarIdentificador(contatoId);
-
-  const conversaId = [
-    canal,
-    EMPRESA_ID,
-    contaId,
-    identificadorSeguro,
-  ].join("_");
-
-  const conversaRef = db
-    .collection("atendimento_conversas")
-    .doc(conversaId);
-
+  const conversaId = criarConversaId(canal, contaId, contatoId);
+  const conversaRef = db.collection(COLECAO_CONVERSAS).doc(conversaId);
   const conversaSnapshot = await conversaRef.get();
+  if (!conversaSnapshot.exists) return;
 
-  if (!conversaSnapshot.exists) {
-    return;
-  }
-
-  const mensagensSnapshot = await conversaRef
+  const limite = converterTimestampMeta(watermark).toMillis();
+  const snapshot = await conversaRef
     .collection("mensagens")
     .orderBy("criadoEm", "desc")
     .limit(200)
     .get();
 
-  if (mensagensSnapshot.empty) {
-    return;
-  }
+  const docs = snapshot.docs.filter((doc) => {
+    const dados = doc.data() || {};
+    const dataCriacao = obterDataEmMillis(dados.criadoEm);
 
-  const mensagensParaAtualizar =
-    mensagensSnapshot.docs.filter((documento) => {
-      const dados = documento.data() || {};
+    if (dados.direcao !== "enviada" || !dataCriacao || dataCriacao > limite) {
+      return false;
+    }
 
-      const criadoEm = dados.criadoEm;
+    // Nunca regride uma mensagem já marcada como lida para entregue.
+    if (status === "delivered" && dados.status === "read") return false;
+    return dados.status !== status;
+  });
 
-      if (!criadoEm?.toMillis) {
-        return false;
-      }
-
-      return (
-        dados.direcao === "enviada" &&
-        criadoEm.toMillis() <= dataLimite.toMillis() &&
-        dados.status !== "read"
+  for (let inicio = 0; inicio < docs.length; inicio += LIMITE_LOTE_FIRESTORE) {
+    const batch = db.batch();
+    for (const documento of docs.slice(inicio, inicio + LIMITE_LOTE_FIRESTORE)) {
+      batch.set(
+        documento.ref,
+        { status, statusAtualizadoEm: Timestamp.now() },
+        { merge: true }
       );
-    });
-
-  if (!mensagensParaAtualizar.length) {
-    return;
+    }
+    await batch.commit();
   }
-
-  const batch = db.batch();
-
-  for (const documento of mensagensParaAtualizar) {
-    batch.set(
-      documento.ref,
-      {
-        status: "read",
-        statusAtualizadoEm: Timestamp.now(),
-      },
-      { merge: true }
-    );
-  }
-
-  await batch.commit();
-
-  console.log(
-    `[Meta Webhook] ${mensagensParaAtualizar.length} mensagem(ns) marcada(s) como lida(s).`
-  );
 }
 
 // ======================================================
-// PROCESSAR EVENTOS DE UMA CONTA
+// // PROCESSAR EVENTOS DE UMA CONTA
 // ======================================================
 
-async function processarEventosEntrada({
-  canal,
-  entrada,
-}) {
-  const contaId = String(entrada.id || "");
+async function processarEventosEntrada({ canal, entrada }) {
+  const contaId = String(entrada?.id || "");
+  if (!contaId) return;
 
-  if (!contaId) {
-    return;
-  }
-
-  // O ID da entrada é o ID da conta profissional
-  // do Instagram ou da Página do Facebook.
-
-  const integracao = await localizarIntegracao(
-    canal,
-    contaId
-  );
-
+  const integracao = await localizarIntegracao(canal, contaId);
   if (!integracao) {
     console.warn(
-      `[Meta Webhook] Integração ${canal} não localizada para ${contaId}.`
+      `[Meta Webhook] Integração ${canal} não localizada/ativa para a conta ${contaId}.`
     );
-
     return;
   }
 
-  if (!integracao.accessToken) {
-    console.warn(
-      "[Meta Webhook] Integração sem token:",
-      integracao.id
-    );
-
-    return;
-  }
-
-  integracao.empresaId = EMPRESA_ID;
-
-  const eventos = entrada.messaging || [];
+  // Instagram Messaging e Messenger enviam eventos no array messaging.
+  const eventos = Array.isArray(entrada.messaging) ? entrada.messaging : [];
 
   for (const evento of eventos) {
     try {
-      // Mensagem recebida ou eco de mensagem enviada.
-
       if (evento.message) {
-        await gravarMensagem({
-          canal,
-          contaId,
-          integracao,
-          evento,
-        });
+        await gravarMensagem({ canal, contaId, integracao, evento });
       }
-
-      // Confirmação de entrega.
 
       if (evento.delivery?.mids?.length) {
         await atualizarStatusMensagem({
@@ -761,7 +522,15 @@ async function processarEventosEntrada({
         });
       }
 
-      // Confirmação de leitura por MID.
+      if (evento.delivery?.watermark) {
+        await atualizarStatusPorWatermark({
+          canal,
+          contaId,
+          contatoId: obterContatoId(evento),
+          watermark: evento.delivery.watermark,
+          status: "delivered",
+        });
+      }
 
       if (evento.read?.mid) {
         await atualizarStatusMensagem({
@@ -770,73 +539,76 @@ async function processarEventosEntrada({
         });
       }
 
-      // Confirmação de leitura por watermark.
-      // O sender é o contato que leu a mensagem.
-
       if (evento.read?.watermark) {
-        await atualizarLeituraPorWatermark({
+        await atualizarStatusPorWatermark({
           canal,
           contaId,
-          contatoId: evento.sender?.id,
+          contatoId: obterContatoId(evento),
           watermark: evento.read.watermark,
+          status: "read",
         });
       }
 
-      // Postbacks e respostas rápidas podem chegar
-      // como eventos separados de mensagem.
-
       if (evento.postback) {
-        console.log(
-          `[Meta Webhook] Postback recebido no canal ${canal}.`
-        );
+        // Registra o postback como mensagem recebida para aparecer no atendimento.
+        const contatoId = obterContatoId(evento);
+        if (contatoId) {
+          await gravarMensagem({
+            canal,
+            contaId,
+            integracao,
+            evento: {
+              ...evento,
+              timestamp: evento.timestamp || Date.now(),
+              message: {
+                mid: evento.postback.mid || null,
+                text: evento.postback.title || evento.postback.payload || "Resposta de botão",
+              },
+            },
+          });
+        }
       }
 
-      if (evento.message?.metadata?.error) {
-        console.warn(
-          "[Meta Webhook] Evento com informação de erro:",
-          evento.message.metadata.error
-        );
+      if (evento.referral && !evento.message && !evento.postback) {
+        console.log(`[Meta Webhook] ${canal}: referral recebido.`);
       }
     } catch (error) {
       console.error(
-        `[Meta Webhook] Erro no evento ${canal}:`,
+        `[Meta Webhook] Erro ao processar evento ${canal}:`,
         error.response?.data || error.message
       );
     }
   }
+
+  // Alguns produtos enviam mudanças em entry.changes em vez de messaging.
+  // Não as convertemos em mensagens; apenas registramos para diagnóstico.
+  if (Array.isArray(entrada.changes) && entrada.changes.length) {
+    console.log(
+      `[Meta Webhook] ${canal}: ${entrada.changes.length} evento(s) changes recebido(s), sem mensagem direta.`
+    );
+  }
 }
 
 // ======================================================
-// PROCESSAR EVENTOS DO INSTAGRAM E FACEBOOK
+// PROCESSAR PAYLOAD META
 // ======================================================
 
 async function processarEventoMeta(payload) {
   let canal;
-
-  if (payload.object === "instagram") {
-    canal = "instagram";
-  } else if (payload.object === "page") {
-    canal = "facebook";
-  } else {
-    console.log(
-      "[Meta Webhook] Evento ignorado:",
-      payload.object
-    );
-
+  if (payload.object === "instagram") canal = "instagram";
+  else if (payload.object === "page") canal = "facebook";
+  else {
+    console.log("[Meta Webhook] Objeto ignorado:", payload.object);
     return;
   }
 
-  const entradas = payload.entry || [];
-
+  const entradas = Array.isArray(payload.entry) ? payload.entry : [];
   for (const entrada of entradas) {
     try {
-      await processarEventosEntrada({
-        canal,
-        entrada,
-      });
+      await processarEventosEntrada({ canal, entrada });
     } catch (error) {
       console.error(
-        `[Meta Webhook] Erro ao processar conta ${entrada.id}:`,
+        `[Meta Webhook] Falha na entrada ${entrada?.id || "sem-id"}:`,
         error.response?.data || error.message
       );
     }
@@ -850,48 +622,31 @@ async function processarEventoMeta(payload) {
 
 router.post("/", (req, res) => {
   if (!validarAssinaturaMeta(req)) {
-    console.warn(
-      "[Meta Webhook] Assinatura inválida."
-    );
-
+    console.warn("[Meta Webhook] Assinatura inválida ou corpo original ausente.");
     return res.sendStatus(401);
   }
 
   const payload = req.body;
-
-  if (!payload || !payload.object) {
+  if (!payload || typeof payload !== "object" || !payload.object) {
     return res.sendStatus(400);
   }
 
-  if (
-    !["instagram", "page"].includes(payload.object)
-  ) {
-    console.log(
-      "[Meta Webhook] Objeto não utilizado:",
-      payload.object
-    );
-
+  if (!["instagram", "page"].includes(payload.object)) {
+    // Outros produtos Meta não pertencem a este webhook de atendimento.
     return res.sendStatus(200);
   }
 
-  // Confirma o recebimento para a Meta imediatamente.
-
+  // Responder rapidamente evita reenvios por timeout da Meta.
   res.sendStatus(200);
 
-  setImmediate(async () => {
-    try {
-      await processarEventoMeta(payload);
-    } catch (error) {
+  setImmediate(() => {
+    processarEventoMeta(payload).catch((error) => {
       console.error(
-        "[Meta Webhook] Erro geral no processamento:",
+        "[Meta Webhook] Erro geral:",
         error.response?.data || error.message
       );
-    }
+    });
   });
 });
-
-// ======================================================
-// EXPORTAÇÃO
-// ======================================================
 
 module.exports = router;

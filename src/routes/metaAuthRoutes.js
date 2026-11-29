@@ -186,6 +186,10 @@ function validarConfiguracaoBase() {
   }
 }
 
+function obterRetornoGestao(resultado) {
+  return `${FRONTEND_URL}/whatsapp?meta=${encodeURIComponent(resultado)}`;
+}
+
 // ======================================================
 // ESTADO OAUTH
 // ======================================================
@@ -330,6 +334,10 @@ async function salvarIntegracao({
   pageAccessToken = null,
   instagramId = null,
   username = null,
+  tokenTipo = "page_access_token",
+  webhookMetodo = "page_subscribed_apps",
+  webhookInscrito = false,
+  webhookErro = null,
   usuarioId,
   empresaId,
 }) {
@@ -367,6 +375,10 @@ async function salvarIntegracao({
       ? String(instagramId)
       : null,
     username: username || null,
+    tokenTipo,
+    webhookMetodo,
+    webhookInscrito: webhookInscrito === true,
+    webhookErro: webhookErro || null,
     conectadoPor: usuarioId,
     empresaId,
     ativo: true,
@@ -400,6 +412,10 @@ async function salvarIntegracao({
       : null,
     conectadoPor: usuarioId,
     empresaId,
+    tokenTipo,
+    webhookMetodo,
+    webhookInscrito: webhookInscrito === true,
+    webhookErro: webhookErro || null,
     atualizadoEm: agora,
   };
 
@@ -420,6 +436,43 @@ async function salvarIntegracao({
     tokenRef,
     canalRef,
   };
+}
+
+// ======================================================
+// ATUALIZAR ESTADO DA ASSINATURA DO WEBHOOK
+// ======================================================
+
+async function atualizarEstadoWebhook(tipo, id, dados = {}) {
+  const docId = `${tipo}_${id}`;
+  const atualizadoEm = Timestamp.now();
+
+  const atualizacao = {
+    webhookInscrito: dados.webhookInscrito === true,
+    webhookErro: dados.webhookErro || null,
+    webhookMetodo:
+      dados.webhookMetodo ||
+      (tipo === "instagram"
+        ? "instagram_dashboard_e_page_subscribed_apps"
+        : "page_subscribed_apps"),
+    webhookAtualizadoEm: atualizadoEm,
+    ...(dados.pageId ? { pageId: String(dados.pageId) } : {}),
+  };
+
+  const batch = db.batch();
+
+  batch.set(
+    db.collection("integracoes_meta_tokens").doc(docId),
+    atualizacao,
+    { merge: true }
+  );
+
+  batch.set(
+    db.collection("atendimento_canais").doc(docId),
+    atualizacao,
+    { merge: true }
+  );
+
+  await batch.commit();
 }
 
 // ======================================================
@@ -589,14 +642,18 @@ async function encontrarPaginaDaContaInstagram(
         }
       );
 
-      const ig =
-        vinculada.instagram_business_account ||
-        vinculada.connected_instagram_account;
+      const contasVinculadas = [
+        vinculada.instagram_business_account,
+        vinculada.connected_instagram_account,
+      ].filter(Boolean);
 
-      if (
-        ig?.id &&
-        String(ig.id) === String(instagramId)
-      ) {
+      const ig = contasVinculadas.find(
+        (conta) =>
+          conta?.id &&
+          String(conta.id) === String(instagramId)
+      );
+
+      if (ig) {
         return {
           pageId: String(pagina.id),
           pageName:
@@ -794,7 +851,7 @@ router.get(
         );
 
         return res.redirect(
-          `${FRONTEND_URL}/whatsapp/numeros?meta=instagram_erro`
+          obterRetornoGestao("instagram_erro")
         );
       }
 
@@ -919,6 +976,9 @@ router.get(
           pageId: vinculo.pageId,
 
           instagramId: String(conta.id),
+          tokenTipo: "page_access_token",
+          webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
+          webhookInscrito: false,
 
           usuarioId: dados.usuarioId,
           empresaId: dados.empresaId,
@@ -931,23 +991,29 @@ router.get(
             vinculo.pageAccessToken
           );
 
-          await db
-            .collection("atendimento_canais")
-            .doc(`instagram_${conta.id}`)
-            .set(
-              {
-                webhookInscrito: true,
-                webhookInscritoEm:
-                  Timestamp.now(),
-                pageId: vinculo.pageId,
-              },
-              { merge: true }
-            );
+          await atualizarEstadoWebhook("instagram", conta.id, {
+            webhookInscrito: true,
+            webhookErro: null,
+            webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
+            pageId: vinculo.pageId,
+          });
         } catch (webhookError) {
           console.error(
             `[Meta Instagram] Falha ao inscrever webhook @${conta.username || conta.id}:`,
             erroMeta(webhookError)
           );
+
+          await atualizarEstadoWebhook("instagram", conta.id, {
+            webhookInscrito: false,
+            webhookErro: erroMeta(webhookError),
+            webhookMetodo: "instagram_dashboard_e_page_subscribed_apps",
+            pageId: vinculo.pageId,
+          }).catch((erroAtualizacao) => {
+            console.error(
+              "[Meta Instagram] Não foi possível registrar a falha do webhook:",
+              erroMeta(erroAtualizacao)
+            );
+          });
 
           falhas.push(
             `@${conta.username || conta.id}: conta salva, mas a inscrição do webhook falhou: ${erroMeta(webhookError)}`
@@ -969,7 +1035,7 @@ router.get(
         : "instagram_conectado";
 
       return res.redirect(
-        `${FRONTEND_URL}/whatsapp/numeros?meta=${resultado}`
+        obterRetornoGestao(resultado)
       );
     } catch (error) {
       console.error(
@@ -978,7 +1044,7 @@ router.get(
       );
 
       return res.redirect(
-        `${FRONTEND_URL}/whatsapp/numeros?meta=instagram_erro`
+        obterRetornoGestao("instagram_erro")
       );
     }
   }
@@ -999,7 +1065,7 @@ router.get(
         );
 
         return res.redirect(
-          `${FRONTEND_URL}/whatsapp/numeros?meta=facebook_erro`
+          obterRetornoGestao("facebook_erro")
         );
       }
 
@@ -1064,6 +1130,9 @@ router.get(
           pageAccessToken: pagina.access_token,
 
           pageId: String(pagina.id),
+          tokenTipo: "page_access_token",
+          webhookMetodo: "page_subscribed_apps",
+          webhookInscrito: false,
 
           usuarioId: dados.usuarioId,
           empresaId: dados.empresaId,
@@ -1076,18 +1145,13 @@ router.get(
               pagina.access_token
             );
 
-          await db
-            .collection("atendimento_canais")
-            .doc(`facebook_${pagina.id}`)
-            .set(
-              {
-                webhookInscrito: inscrita,
-                webhookInscritoEm: inscrita
-                  ? Timestamp.now()
-                  : null,
-              },
-              { merge: true }
-            );
+          await atualizarEstadoWebhook("facebook", pagina.id, {
+            webhookInscrito: inscrita,
+            webhookErro: inscrita
+              ? null
+              : "A Meta não confirmou a inscrição da Página.",
+            webhookMetodo: "page_subscribed_apps",
+          });
 
           if (!inscrita) {
             falhas.push(
@@ -1099,6 +1163,17 @@ router.get(
             `[Meta Facebook] Falha ao inscrever Página ${pagina.id}:`,
             erroMeta(webhookError)
           );
+
+          await atualizarEstadoWebhook("facebook", pagina.id, {
+            webhookInscrito: false,
+            webhookErro: erroMeta(webhookError),
+            webhookMetodo: "page_subscribed_apps",
+          }).catch((erroAtualizacao) => {
+            console.error(
+              "[Meta Facebook] Não foi possível registrar a falha do webhook:",
+              erroMeta(erroAtualizacao)
+            );
+          });
 
           falhas.push(
             `${pagina.name || pagina.id}: ${erroMeta(webhookError)}`
@@ -1115,11 +1190,11 @@ router.get(
       }
 
       return res.redirect(
-        `${FRONTEND_URL}/whatsapp/numeros?meta=${
+        obterRetornoGestao(
           falhas.length
             ? "facebook_parcial"
             : "facebook_conectado"
-        }`
+        )
       );
     } catch (error) {
       console.error(
@@ -1128,7 +1203,7 @@ router.get(
       );
 
       return res.redirect(
-        `${FRONTEND_URL}/whatsapp/numeros?meta=facebook_erro`
+        obterRetornoGestao("facebook_erro")
       );
     }
   }
