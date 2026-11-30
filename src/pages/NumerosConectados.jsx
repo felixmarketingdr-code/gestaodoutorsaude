@@ -179,10 +179,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
         throw new Error(dados.mensagem || dados.erro || `Falha ao consultar status das contas (${resposta.status}).`);
       }
       const listaCanais = Array.isArray(dados.canais)
-        ? dados.canais.map((item, index) => ({
-            ...item,
-            id: item?.id || `${item?.tipo || item?.canal || "meta"}_${item?.metaId || item?.pageId || item?.instagramId || index}`,
-          }))
+        ? dados.canais
         : Array.isArray(dados.contas)
           ? dados.contas
           : Array.isArray(dados.data?.canais)
@@ -227,8 +224,8 @@ export default function NumerosConectados({ usuario, onNavigate }) {
       collection(db, "atendimento_canais"),
       (snapshot) => {
         const lista = snapshot.docs.map((item) => ({
-          ...item.data(),
           id: item.id,
+          ...item.data(),
         }));
         setCanais(lista);
         setCarregando(false);
@@ -770,7 +767,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
               (provedorCanal === "WhatsApp Web - Baileys" || canal.sessaoId);
 
             return (
-            <article key={String(canal.id || chaveUnicaCanal(canal))} style={canalCard}>
+            <article key={canal.id} style={canalCard}>
               <div style={canalTopo}>
                 <IconeCanal tipo={tipoCanal} />
 

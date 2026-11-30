@@ -821,9 +821,16 @@ async function enviarResposta(event) {
           conversationId: conversaAtiva.id,
           texto,
           canal: "whatsapp",
-          telefone: conversaAtiva.telefone,
+          telefone:
+            conversaAtiva.telefone ||
+            conversaAtiva.phone ||
+            conversaAtiva.waId ||
+            conversaAtiva.remoteJid ||
+            null,
           numeroConectadoId:
-            conversaAtiva.numeroConectadoId || null,
+            conversaAtiva.numeroConectadoId ||
+            conversaAtiva.phoneNumberId ||
+            null,
           departamento: normalizarDepartamento(
             conversaAtiva.departamento
           ),
@@ -882,6 +889,23 @@ async function enviarResposta(event) {
 
   return (
     <section style={pagina}>
+      <style>{`
+        .ds-chat-scroll { scrollbar-width: thin; scrollbar-color: #94a3b8 #e2e8f0; }
+        .ds-chat-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+        .ds-chat-scroll::-webkit-scrollbar-track { background: #e2e8f0; border-radius: 8px; }
+        .ds-chat-scroll::-webkit-scrollbar-thumb { background: #94a3b8; border: 2px solid #e2e8f0; border-radius: 8px; }
+        .ds-chat-scroll::-webkit-scrollbar-thumb:hover { background: #64748b; }
+        @media (max-width: 900px) {
+          .ds-central-layout { grid-template-columns: minmax(0, 1fr) !important; height: auto !important; max-height: none !important; }
+          .ds-central-layout > aside { max-height: 300px; min-height: 180px; border-right: 0 !important; border-bottom: 1px solid #e2e8f0; }
+          .ds-central-layout > main { min-height: 520px; }
+        }
+        @media (max-width: 560px) {
+          .ds-central-layout > main { min-height: 560px; }
+          .ds-central-layout textarea { font-size: 16px !important; }
+          .ds-central-layout form button[type="submit"] { min-width: 48px; padding: 10px; }
+        }
+      `}</style>
       {/* CABEÇALHO */}
 
       <header style={topo}>
@@ -1008,7 +1032,7 @@ async function enviarResposta(event) {
 
       {/* LAYOUT PRINCIPAL */}
 
-      <div style={layout}>
+      <div className="ds-central-layout" style={layout}>
         {/* LISTA DE CONVERSAS */}
 
         <aside style={listaPainel}>
@@ -1065,7 +1089,7 @@ async function enviarResposta(event) {
 
           {/* CONVERSAS */}
 
-          <div style={listaConversas}>
+          <div className="ds-chat-scroll" style={listaConversas}>
             {carregando ? (
               <div style={estadoVazio}>
                 <RefreshCw size={22} />
@@ -1252,7 +1276,7 @@ async function enviarResposta(event) {
 
               {/* HISTÓRICO */}
 
-              <div ref={historicoRef} style={historico}>
+              <div ref={historicoRef} className="ds-chat-scroll" style={historico}>
                 {carregandoMensagens ? (
                   <div style={estadoVazio}>
                     <RefreshCw size={22} />
@@ -1348,7 +1372,7 @@ async function enviarResposta(event) {
 
               {/* CAMPO DE RESPOSTA */}
 
-              <form onSubmit={enviarResposta} style={respostaArea}>
+              <form onSubmit={enviarResposta} style={respostaArea} aria-label="Enviar mensagem ao contato">
                 <div style={respostaFerramentas}>
                   <button
                     type="button"
@@ -1396,6 +1420,7 @@ async function enviarResposta(event) {
                       setTextoResposta(event.target.value)
                     }
                     placeholder="Digite sua mensagem..."
+                    aria-label="Digite sua mensagem para o contato"
                     rows={2}
                     style={campoResposta}
                     onKeyDown={(event) => {
@@ -1444,10 +1469,14 @@ async function enviarResposta(event) {
 // ==========================================
 
 const pagina = {
-  padding: 20,
+  padding: 16,
   minHeight: "calc(100vh - 90px)",
   boxSizing: "border-box",
   background: "#f8fafc",
+  display: "flex",
+  flexDirection: "column",
+  width: "100%",
+  minWidth: 0,
 };
 
 const topo = {
@@ -1529,9 +1558,10 @@ const contadorAtivo = {
 const layout = {
   display: "grid",
   gridTemplateColumns: "minmax(260px, 350px) minmax(0, 1fr)",
-  height: "calc(100vh - 310px)",
-  minHeight: 510,
-  maxHeight: 850,
+  height: "clamp(430px, calc(100vh - 390px), 760px)",
+  minHeight: 430,
+  maxHeight: 760,
+  flex: "0 0 auto",
   background: "#fff",
   border: "1px solid #e2e8f0",
   borderRadius: 13,
@@ -1542,6 +1572,9 @@ const listaPainel = {
   display: "flex",
   flexDirection: "column",
   minWidth: 0,
+  minHeight: 0,
+  height: "100%",
+  overflow: "hidden",
   borderRight: "1px solid #e2e8f0",
 };
 
@@ -1608,11 +1641,14 @@ const abaCanalAtiva = {
 };
 
 const listaConversas = {
-  flex: 1,
+  flex: "1 1 0",
   minHeight: 0,
-  overflowY: "auto",
+  height: 0,
+  overflowY: "scroll",
+  overflowX: "hidden",
   overscrollBehavior: "contain",
-  scrollbarGutter: "stable",
+  scrollbarGutter: "stable both-edges",
+  WebkitOverflowScrolling: "touch",
 };
 
 const itemConversa = {
@@ -1669,6 +1705,9 @@ const chatPainel = {
   flexDirection: "column",
   minWidth: 0,
   minHeight: 0,
+  height: "100%",
+  overflow: "hidden",
+  position: "relative",
 };
 
 const painelInicial = {
@@ -1763,11 +1802,14 @@ const botaoCancelar = {
 };
 
 const historico = {
-  flex: 1,
+  flex: "1 1 0",
   minHeight: 0,
-  overflowY: "auto",
+  height: 0,
+  overflowY: "scroll",
+  overflowX: "hidden",
   overscrollBehavior: "contain",
-  scrollbarGutter: "stable",
+  scrollbarGutter: "stable both-edges",
+  WebkitOverflowScrolling: "touch",
   padding: 16,
   background: "#f8fafc",
 };
@@ -1804,6 +1846,14 @@ const horaMensagem = {
 };
 
 const respostaArea = {
+  flex: "0 0 auto",
+  position: "relative",
+  zIndex: 2,
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+  width: "100%",
+  boxSizing: "border-box",
   padding: 12,
   borderTop: "1px solid #e2e8f0",
   background: "#fff",
@@ -1829,26 +1879,38 @@ const botaoFerramenta = {
 const respostaLinha = {
   display: "flex",
   alignItems: "stretch",
+  width: "100%",
+  minWidth: 0,
   gap: 9,
 };
 
 const campoResposta = {
-  flex: 1,
+  flex: "1 1 auto",
+  display: "block",
+  width: "100%",
   minWidth: 0,
+  minHeight: 48,
+  maxHeight: 140,
+  boxSizing: "border-box",
   resize: "vertical",
   border: "1px solid #cbd5e1",
   borderRadius: 9,
   padding: 11,
-  fontSize: 13,
+  fontSize: 14,
+  lineHeight: 1.45,
   outline: "none",
   fontFamily: "inherit",
+  background: "#fff",
+  color: "#0f172a",
 };
 
 const botaoEnviar = {
   display: "inline-flex",
+  flex: "0 0 auto",
   alignItems: "center",
   justifyContent: "center",
   gap: 7,
+  minWidth: 104,
   border: 0,
   borderRadius: 9,
   padding: "10px 14px",
@@ -1856,7 +1918,7 @@ const botaoEnviar = {
   color: "#fff",
   fontWeight: 650,
   cursor: "pointer",
-  alignSelf: "center",
+  alignSelf: "stretch",
 };
 
 const dicaEnvio = {
