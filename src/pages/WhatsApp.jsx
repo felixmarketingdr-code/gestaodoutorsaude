@@ -1,5 +1,5 @@
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   collection,
@@ -25,7 +25,6 @@ import {
   Mic,
   MapPin,
   Send,
-  Paperclip,
   CalendarCheck,
   FlaskConical,
   ShoppingBag,
@@ -35,6 +34,9 @@ import {
   X,
   Check,
   CheckCheck,
+  Smile,
+  Paperclip,
+  ExternalLink,
 } from "lucide-react";
 
 import { db } from "../config/firebase";
@@ -289,6 +291,40 @@ function iconeMensagem(tipo) {
   }
 }
 
+function quantidadeNaoLidas(conversa) {
+  const valor =
+    conversa?.naoLidas ??
+    conversa?.mensagensNaoLidas ??
+    conversa?.unreadCount ??
+    conversa?.unread ??
+    0;
+  const numero = Number(valor);
+  return Number.isFinite(numero) && numero > 0 ? Math.floor(numero) : 0;
+}
+
+function urlMidia(msg) {
+  return (
+    msg?.mediaUrl ||
+    msg?.url ||
+    msg?.arquivoUrl ||
+    msg?.anexo?.url ||
+    msg?.media?.url ||
+    msg?.message?.image?.url ||
+    msg?.message?.audio?.url ||
+    ""
+  );
+}
+
+function tipoMidia(msg) {
+  const tipo = String(msg?.tipo || msg?.type || msg?.messageType || "").toLowerCase();
+  const mime = String(msg?.mimeType || msg?.mimetype || msg?.anexo?.mimeType || "").toLowerCase();
+  if (tipo.includes("image") || mime.startsWith("image/")) return "image";
+  if (tipo.includes("audio") || tipo.includes("voice") || mime.startsWith("audio/")) return "audio";
+  if (tipo.includes("video") || mime.startsWith("video/")) return "video";
+  if (tipo.includes("document") || mime.includes("pdf")) return "document";
+  return tipo;
+}
+
 // ==========================================
 // COMPONENTE PRINCIPAL
 // ==========================================
@@ -302,6 +338,8 @@ export default function WhatsApp({ usuario, onNavigate, canalInicial = "todos", 
   const [conversas, setConversas] = useState([]);
   const [conversaAtiva, setConversaAtiva] = useState(null);
   const [mensagens, setMensagens] = useState([]);
+  const historicoRef = useRef(null);
+  const [mostrarEmojis, setMostrarEmojis] = useState(false);
 
   const [carregando, setCarregando] = useState(true);
   const [carregandoMensagens, setCarregandoMensagens] = useState(false);
@@ -350,6 +388,7 @@ export default function WhatsApp({ usuario, onNavigate, canalInicial = "todos", 
 
   const [textoResposta, setTextoResposta] = useState("");
   const [enviando, setEnviando] = useState(false);
+  const [sincronizandoMeta, setSincronizandoMeta] = useState(false);
 
   // ==========================================
   // RECEBER CONVERSAS DO FIRESTORE
@@ -460,6 +499,94 @@ export default function WhatsApp({ usuario, onNavigate, canalInicial = "todos", 
     return () => cancelar();
   }, [conversaAtiva?.id]);
 
+  // Mantém o histórico no fim quando uma conversa abre ou recebe mensagem.
+  useEffect(() => {
+    const elemento = historicoRef.current;
+    if (!elemento) return;
+    elemento.scrollTop = elemento.scrollHeight;
+  }, [mensagens, conversaAtiva?.id]);
+
+  // ==========================================
+  // IMPORTAR CONVERSAS DO INBOX META
+  // Usa a rota existente POST /api/meta/sincronizar.
+  // O backend consulta a API oficial e grava no Firestore;
+  // o onSnapshot acima atualiza a lista automaticamente.
+  // ==========================================
+
+  async function sincronizarInboxMeta() {
+    if (sincronizandoMeta) return;
+
+    const usuarioAtual = getAuth().currentUser;
+    if (!usuarioAtual) {
+      setErro("Sua sessão expirou. Entre novamente para sincronizar o Inbox.");
+      return;
+    }
+
+    const canaisParaSincronizar =
+      canal === "facebook" || canal === "instagram"
+        ? [canal]
+        : ["facebook", "instagram"];
+
+    setSincronizandoMeta(true);
+    setErro("");
+    setSucesso("");
+
+    try {
+      const token = await usuarioAtual.getIdToken();
+
+      const resultados = await Promise.all(
+        canaisParaSincronizar.map(async (canalMeta) => {
+          const resposta = await fetch(`${API_URL}/api/meta/sincronizar`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ canal: canalMeta }),
+          });
+
+          const dados = await resposta.json().catch(() => ({}));
+
+          if (!resposta.ok || dados.sucesso === false) {
+            throw new Error(
+              `${canalMeta === "instagram" ? "Instagram Direct" : "Facebook Messenger"}: ${
+                dados.detalhe || dados.mensagem || `HTTP ${resposta.status}`
+              }`
+            );
+          }
+
+          return {
+            canal: canalMeta,
+            conversas: Number(dados.conversasImportadas || 0),
+            mensagens: Number(dados.mensagensImportadas || 0),
+            avisos: Array.isArray(dados.avisos) ? dados.avisos : [],
+          };
+        })
+      );
+
+      const resumo = resultados
+        .map((item) =>
+          `${item.canal === "instagram" ? "Instagram" : "Facebook"}: ${item.conversas} conversas e ${item.mensagens} mensagens`
+        )
+        .join(" · ");
+
+      const avisos = resultados.flatMap((item) => item.avisos);
+      setSucesso(
+        `Sincronização concluída. ${resumo}. As conversas estão sendo atualizadas pelo Firestore.${
+          avisos.length ? ` Avisos: ${avisos.slice(0, 3).join(" | ")}` : ""
+        }`
+      );
+    } catch (error) {
+      console.error("[Central de Conversas] Erro ao sincronizar Inbox Meta:", error);
+      setErro(
+        error.message ||
+        "Não foi possível importar as conversas. Confira a conexão Meta, as permissões e os tokens no backend."
+      );
+    } finally {
+      setSincronizandoMeta(false);
+    }
+  }
+
   // ==========================================
   // FILTRAR CONVERSAS
   // ==========================================
@@ -536,7 +663,18 @@ export default function WhatsApp({ usuario, onNavigate, canalInicial = "todos", 
     setSucesso("");
     setMostrarRedirecionamento(false);
     setTextoResposta("");
+    setMostrarEmojis(false);
     setConversaAtiva(item);
+
+    // Zera o contador de não lidas no documento da conversa.
+    if (quantidadeNaoLidas(item) > 0) {
+      updateDoc(doc(db, "atendimento_conversas", item.id), {
+        naoLidas: 0,
+        atualizadoEm: serverTimestamp(),
+      }).catch((error) => {
+        console.warn("Não foi possível marcar a conversa como lida:", error);
+      });
+    }
   }
 
   // ==========================================
@@ -755,14 +893,32 @@ async function enviarResposta(event) {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate?.("/whatsapp/numeros")}
-          style={botaoPrimario}
-        >
-          <Phone size={17} />
-          Conectar telefones e contas
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={sincronizarInboxMeta}
+            disabled={sincronizandoMeta}
+            style={{
+              ...botaoPrimario,
+              background: sincronizandoMeta ? "#64748b" : "#0f766e",
+              opacity: sincronizandoMeta ? 0.75 : 1,
+              cursor: sincronizandoMeta ? "wait" : "pointer",
+            }}
+            title="Importar conversas existentes do Instagram Direct e Facebook Messenger"
+          >
+            <RefreshCw size={16} />
+            {sincronizandoMeta ? "Importando Inbox..." : "Importar Inbox Meta"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate?.("/whatsapp/numeros")}
+            style={botaoPrimario}
+          >
+            <Phone size={17} />
+            Conectar telefones e contas
+          </button>
+        </div>
       </header>
 
       {/* ALERTAS */}
@@ -945,7 +1101,14 @@ async function enviarResposta(event) {
                         {item.contatoNome || item.nome || item.instagramUsername || item.username || item.telefone || item.phone || item.waId || item.contatoId || "Contato"}
                       </strong>
 
-                      {iconeCanal(identificarCanalConversa(item))}
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        {iconeCanal(identificarCanalConversa(item))}
+                        {quantidadeNaoLidas(item) > 0 && (
+                          <span style={badgeNaoLidas}>
+                            {quantidadeNaoLidas(item) > 99 ? "99+" : quantidadeNaoLidas(item)}
+                          </span>
+                        )}
+                      </span>
                     </div>
 
                     <p style={ultimaMensagem}>
@@ -1089,7 +1252,7 @@ async function enviarResposta(event) {
 
               {/* HISTÓRICO */}
 
-              <div style={historico}>
+              <div ref={historicoRef} style={historico}>
                 {carregandoMensagens ? (
                   <div style={estadoVazio}>
                     <RefreshCw size={22} />
@@ -1133,9 +1296,27 @@ async function enviarResposta(event) {
                             </div>
                           )}
 
-                          <div style={textoBalao}>
-                            {textoMensagem(msg)}
-                          </div>
+                          {(() => {
+                            const tipo = tipoMidia(msg);
+                            const url = urlMidia(msg);
+                            if (url && tipo === "image") {
+                              return (
+                                <a href={url} target="_blank" rel="noreferrer" style={{ display: "block" }}>
+                                  <img src={url} alt="Imagem enviada na conversa" style={midiaImagem} loading="lazy" />
+                                </a>
+                              );
+                            }
+                            if (url && tipo === "audio") {
+                              return <audio controls preload="metadata" src={url} style={{ width: "min(280px, 100%)" }}>Seu navegador não reproduz este áudio.</audio>;
+                            }
+                            if (url && tipo === "video") {
+                              return <video controls preload="metadata" src={url} style={midiaVideo}>Seu navegador não reproduz este vídeo.</video>;
+                            }
+                            if (url && tipo === "document") {
+                              return <a href={url} target="_blank" rel="noreferrer" style={linkArquivo}><FileText size={16} /> {msg.nomeArquivo || msg.fileName || "Abrir documento"} <ExternalLink size={13} /></a>;
+                            }
+                            return <div style={textoBalao}>{textoMensagem(msg)}</div>;
+                          })()}
 
                           <div style={{ ...horaMensagem, display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 5 }}>
                             <span>{dataHora(msg.criadoEm)}</span>
@@ -1171,6 +1352,14 @@ async function enviarResposta(event) {
                 <div style={respostaFerramentas}>
                   <button
                     type="button"
+                    title="Inserir emoji"
+                    style={botaoFerramenta}
+                    onClick={() => setMostrarEmojis((valor) => !valor)}
+                  >
+                    <Smile size={18} />
+                  </button>
+                  <button
+                    type="button"
                     title="Anexar arquivo"
                     style={botaoFerramenta}
                     onClick={() =>
@@ -1191,6 +1380,14 @@ async function enviarResposta(event) {
                     <Image size={18} />
                   </button>
                 </div>
+
+                {mostrarEmojis && (
+                  <div style={painelEmojis} aria-label="Selecionar emoji">
+                    {["😀","😁","😂","😊","😍","🥰","😘","😉","🤔","😢","🙏","👏","👍","❤️","🎉","💚","📅","🩺"].map((emoji) => (
+                      <button key={emoji} type="button" style={botaoEmoji} onClick={() => setTextoResposta((texto) => `${texto}${emoji}`)}>{emoji}</button>
+                    ))}
+                  </div>
+                )}
 
                 <div style={respostaLinha}>
                   <textarea
@@ -1236,7 +1433,7 @@ async function enviarResposta(event) {
       </div>
 
       <p style={rodape}>
-        Central conectada em tempo real ao Firebase Firestore.
+        Central atualizada em tempo real pelo Firestore; use “Importar Inbox Meta” para buscar conversas existentes nas contas autorizadas.
       </p>
     </section>
   );
@@ -1412,7 +1609,10 @@ const abaCanalAtiva = {
 
 const listaConversas = {
   flex: 1,
+  minHeight: 0,
   overflowY: "auto",
+  overscrollBehavior: "contain",
+  scrollbarGutter: "stable",
 };
 
 const itemConversa = {
@@ -1566,6 +1766,8 @@ const historico = {
   flex: 1,
   minHeight: 0,
   overflowY: "auto",
+  overscrollBehavior: "contain",
+  scrollbarGutter: "stable",
   padding: 16,
   background: "#f8fafc",
 };
@@ -1722,6 +1924,64 @@ const estadoVazio = {
   alignItems: "center",
   gap: 9,
   fontSize: 13,
+};
+
+const badgeNaoLidas = {
+  minWidth: 19,
+  height: 19,
+  padding: "0 5px",
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  borderRadius: 20,
+  background: "#16a34a",
+  color: "#fff",
+  fontSize: 10,
+  fontWeight: 700,
+};
+
+const painelEmojis = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 4,
+  padding: 8,
+  marginBottom: 8,
+  border: "1px solid #e2e8f0",
+  borderRadius: 9,
+  background: "#fff",
+};
+
+const botaoEmoji = {
+  border: 0,
+  borderRadius: 6,
+  background: "transparent",
+  padding: 5,
+  fontSize: 20,
+  cursor: "pointer",
+};
+
+const midiaImagem = {
+  display: "block",
+  maxWidth: "min(320px, 100%)",
+  maxHeight: 340,
+  objectFit: "contain",
+  borderRadius: 9,
+};
+
+const midiaVideo = {
+  display: "block",
+  width: "min(320px, 100%)",
+  maxHeight: 340,
+  borderRadius: 9,
+};
+
+const linkArquivo = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 7,
+  color: "#1d4ed8",
+  fontSize: 13,
+  textDecoration: "none",
 };
 
 const rodape = {
