@@ -93,7 +93,14 @@ function statusNormalizado(canal) {
     canal?.estado,
   ].map((valor) => String(valor || "").trim().toLowerCase());
 
-  if (canal?.ativo === false || canal?.connected === false || canal?.conectado === false) {
+  if (
+    canal?.ativo === false ||
+    canal?.active === false ||
+    canal?.isActive === false ||
+    canal?.connected === false ||
+    canal?.isConnected === false ||
+    canal?.conectado === false
+  ) {
     return "desconectado";
   }
   if (valores.some((valor) => ["desconectado", "disconnected", "close", "closed", "offline", "logout", "logged_out"].includes(valor))) {
@@ -104,7 +111,11 @@ function statusNormalizado(canal) {
   }
   if (
     canal?.connected === true ||
+    canal?.isConnected === true ||
     canal?.conectado === true ||
+    canal?.ativo === true ||
+    canal?.active === true ||
+    canal?.isActive === true ||
     valores.some((valor) => ["conectado", "connected", "open", "ready", "authenticated", "online", "ativo", "active"].includes(valor))
   ) {
     return "conectado";
@@ -114,6 +125,22 @@ function statusNormalizado(canal) {
 
 function canalEstaConectado(canal) {
   return statusNormalizado(canal) === "conectado";
+}
+
+// Usa o identificador real da plataforma para não contar a mesma conta
+// duas vezes quando ela aparece tanto no Firestore quanto na resposta da API.
+function chaveUnicaCanal(canal) {
+  const tipo = identificarTipoCanal(canal) || "outro";
+  const identificador =
+    canal?.pageId ||
+    canal?.instagramId ||
+    canal?.phoneNumberId ||
+    canal?.whatsappBusinessAccountId ||
+    canal?.metaId ||
+    canal?.sessaoId ||
+    canal?.id;
+
+  return `${tipo}:${String(identificador || "").replace(/^(facebook|instagram|whatsapp)_/, "")}`;
 }
 
 export default function NumerosConectados({ usuario, onNavigate }) {
@@ -151,7 +178,14 @@ export default function NumerosConectados({ usuario, onNavigate }) {
       if (!resposta.ok || dados.sucesso === false) {
         throw new Error(dados.mensagem || dados.erro || `Falha ao consultar status das contas (${resposta.status}).`);
       }
-      setCanaisApi(Array.isArray(dados.canais) ? dados.canais : []);
+      const listaCanais = Array.isArray(dados.canais)
+        ? dados.canais
+        : Array.isArray(dados.contas)
+          ? dados.contas
+          : Array.isArray(dados.data?.canais)
+            ? dados.data.canais
+            : [];
+      setCanaisApi(listaCanais);
     } catch (error) {
       console.error("Erro ao consultar /api/meta/status:", error);
       if (!silencioso) setErro(error.message || "Não foi possível atualizar as contas Meta.");
@@ -160,14 +194,22 @@ export default function NumerosConectados({ usuario, onNavigate }) {
     }
   }, [usuario?.uid]);
 
-  // Backend prevalece para Instagram/Facebook; Firestore continua fornecendo os demais canais.
+  // Combina Firestore e backend usando o ID real da conta.
+  // A resposta mais recente do backend prevalece para Instagram/Facebook,
+  // sem duplicar a mesma conta se os IDs dos documentos forem diferentes.
   const canaisCombinados = (() => {
     const mapa = new Map();
-    canais.forEach((canal) => mapa.set(canal.id, canal));
-    canaisApi.forEach((canal) => {
-      const anterior = mapa.get(canal.id) || {};
-      mapa.set(canal.id, { ...anterior, ...canal });
+
+    canais.forEach((canal) => {
+      mapa.set(chaveUnicaCanal(canal), canal);
     });
+
+    canaisApi.forEach((canal) => {
+      const chave = chaveUnicaCanal(canal);
+      const anterior = mapa.get(chave) || {};
+      mapa.set(chave, { ...anterior, ...canal, id: canal.id || anterior.id });
+    });
+
     return Array.from(mapa.values());
   })();
 
@@ -700,7 +742,7 @@ export default function NumerosConectados({ usuario, onNavigate }) {
         <div>
           <h2 style={tituloSecao}>Canais cadastrados</h2>
           <p style={subtitulo}>
-            Números e contas registrados no sistema.
+            Contas ativas por plataforma. Contas desconectadas permanecem cadastradas, mas não entram na contagem.
           </p>
         </div>
         <button type="button" style={botaoSecundario}
