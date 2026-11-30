@@ -400,7 +400,7 @@ app.use((error, req, res, next) => {
     return next(error);
   }
 
-  const status = error.status || 500;
+  const status = error.status || error.statusCode || (error instanceof SyntaxError ? 400 : 500);
 
   return res.status(status).json({
     sucesso: false,
@@ -512,6 +512,8 @@ const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(
     "Meta enviar: POST /api/meta/enviar"
   );
+
+  console.log("Meta sincronizar: POST /api/meta/sincronizar");
 
   console.log("====================================");
 });
