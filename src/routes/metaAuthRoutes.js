@@ -613,6 +613,28 @@ async function obterTokenLongaDuracaoFacebook(
 }
 
 // ======================================================
+// DIAGNÓSTICO DE PERMISSÕES DO FACEBOOK
+// ======================================================
+
+async function diagnosticarPermissoesFacebook(accessToken) {
+  // A Meta retorna o estado efetivo das permissões concedidas ao usuário.
+  // Nunca registrar nem devolver o access token ao navegador.
+  const resposta = await graphGet("me/permissions", accessToken);
+  const permissoes = Array.isArray(resposta?.data) ? resposta.data : [];
+  const mapa = Object.fromEntries(
+    permissoes.map((item) => [String(item.permission), String(item.status)])
+  );
+
+  return {
+    permissoes,
+    pagesShowList: mapa.pages_show_list || "não retornada",
+    pagesReadEngagement: mapa.pages_read_engagement || "não retornada",
+    pagesManageMetadata: mapa.pages_manage_metadata || "não retornada",
+    pagesMessaging: mapa.pages_messaging || "não retornada",
+  };
+}
+
+// ======================================================
 // BUSCAR PÁGINAS DO FACEBOOK
 // ======================================================
 
@@ -864,6 +886,11 @@ router.get(
         FACEBOOK_SCOPES
       );
 
+      // Solicita novamente permissões que tenham sido recusadas anteriormente.
+      // A aprovação final continua dependendo das permissões do app e do acesso
+      // real do perfil à Página no Meta Business.
+      url.searchParams.set("auth_type", "rerequest");
+      url.searchParams.set("return_scopes", "true");
       url.searchParams.set("state", state);
 
       return res.json({
@@ -1027,24 +1054,48 @@ router.get(
           tokenCurto
         );
 
-      const paginas =
-        await buscarPaginasFacebook(
-          tokenUsuario
+      // Primeiro verifica quais permissões a Meta realmente concedeu.
+      const diagnosticoPermissoes =
+        await diagnosticarPermissoesFacebook(tokenUsuario);
+
+      console.log("[Meta Facebook] Permissões concedidas:", {
+        pagesShowList: diagnosticoPermissoes.pagesShowList,
+        pagesReadEngagement: diagnosticoPermissoes.pagesReadEngagement,
+        pagesManageMetadata: diagnosticoPermissoes.pagesManageMetadata,
+        pagesMessaging: diagnosticoPermissoes.pagesMessaging,
+      });
+
+      if (diagnosticoPermissoes.pagesShowList !== "granted") {
+        throw new Error(
+          `A Meta não concedeu pages_show_list (status: ${diagnosticoPermissoes.pagesShowList}). Reautorize o Facebook e aceite a permissão de listar Páginas. Confira também se o aplicativo possui acesso aprovado a essa permissão.`
         );
+      }
+
+      const paginas = await buscarPaginasFacebook(tokenUsuario);
+
+      // Loga somente identificadores e nomes públicos das Páginas; nunca tokens.
+      console.log(
+        "[Meta Facebook] Páginas disponibilizadas ao perfil:",
+        paginas.map((pagina) => ({ id: String(pagina.id), nome: pagina.name || null, tarefas: pagina.tasks || [] }))
+      );
 
       if (!paginas.length) {
         throw new Error(
-          "Nenhuma Página foi encontrada. Verifique pages_show_list e as tarefas de acesso à Página."
+          `A permissão pages_show_list foi concedida, mas /me/accounts não retornou nenhuma Página. O perfil usado no login precisa ter acesso à Página ${META_TARGET_PAGE_ID} no Facebook/Meta Business, e o aplicativo precisa estar autorizado para esse ativo.`
         );
       }
 
       const paginaAlvo = paginas.find(
         (pagina) => String(pagina.id) === String(META_TARGET_PAGE_ID)
       );
+
       if (!paginaAlvo) {
-        const nomes = paginas.map((p) => `${p.name || "Sem nome"} (${p.id})`).join(", ");
+        const nomes = paginas
+          .map((pagina) => `${pagina.name || "Sem nome"} (${pagina.id})`)
+          .join(", ");
+
         throw new Error(
-          `A Página correta ${META_TARGET_PAGE_ID} não foi liberada para o perfil conectado. Páginas retornadas: ${nomes || "nenhuma"}. Entre com o Facebook que administra Doutor de Todos e conceda acesso à Página correta.`
+          `O perfil autorizou o aplicativo, mas não disponibilizou a Página Doutor de Todos (${META_TARGET_PAGE_ID}). Páginas retornadas pela Meta: ${nomes}. Entre com o perfil que tem acesso à Página correta e conceda acesso ao aplicativo. O sistema não cadastrará outra Página automaticamente.`
         );
       }
 
@@ -1053,7 +1104,10 @@ router.get(
 
       for (const pagina of [paginaAlvo]) {
         if (!pagina?.id || !pagina?.access_token) {
-          throw new Error(`A Página ${META_TARGET_PAGE_ID} foi encontrada, mas a Meta não forneceu o token de acesso dela.`);
+          const tarefas = Array.isArray(pagina?.tasks) ? pagina.tasks.join(", ") : "não informadas";
+          throw new Error(
+            `A Página ${META_TARGET_PAGE_ID} foi listada, mas a Meta não forneceu o Page Access Token. Tarefas retornadas: ${tarefas}. Revise o acesso do perfil à Página e as permissões pages_read_engagement/pages_manage_metadata.`
+          );
         }
 
         await salvarIntegracao({

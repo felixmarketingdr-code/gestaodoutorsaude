@@ -315,6 +315,16 @@ app.use(
 // HEALTH CHECK
 // ========================================
 
+// Raiz simples para verificações do Render/navegador.
+// A API continua tendo seu health check detalhado em /api/health.
+app.get("/", (req, res) => {
+  return res.status(200).json({
+    sucesso: true,
+    servico: "Gestão Doutor Saúde API",
+    health: "/api/health",
+  });
+});
+
 app.get("/api/health", (req, res) => {
   return res.status(200).json({
     sucesso: true,
