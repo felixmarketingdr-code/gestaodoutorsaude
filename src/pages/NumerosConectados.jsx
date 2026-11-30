@@ -451,12 +451,23 @@ export default function NumerosConectados({ usuario, onNavigate }) {
   }
 
   async function conectarRedeSocial(tipo) {
+    if (!["instagram", "facebook"].includes(tipo)) {
+      setErro("Tipo de conexão inválido.");
+      return;
+    }
+
     setConectando(true);
     setErro("");
     setSucesso("");
 
+    console.info(`[META] Iniciando autorização: ${tipo}`);
+
     try {
       const token = await obterToken();
+
+      if (!token) {
+        throw new Error("Não foi possível obter a sessão de autenticação. Entre novamente.");
+      }
 
       const endpoint =
         tipo === "instagram"
@@ -469,30 +480,66 @@ export default function NumerosConectados({ usuario, onNavigate }) {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
         },
+        cache: "no-store",
       });
 
       const dados = await resposta.json().catch(() => ({}));
 
-      if (!resposta.ok) {
+      console.info("[META] Resposta do backend:", {
+        tipo,
+        status: resposta.status,
+        sucesso: dados.sucesso,
+        possuiUrl: Boolean(dados.urlAutorizacao || dados.url),
+      });
+
+      if (!resposta.ok || dados.sucesso === false) {
         throw new Error(
-          dados.erro ||
-          dados.message ||
-          `Não foi possível iniciar a autorização (${resposta.status}).`
+          dados.mensagem ||
+            dados.erro ||
+            dados.message ||
+            `O servidor recusou a autorização (${resposta.status}).`
         );
       }
 
-      const url = dados.urlAutorizacao || dados.url;
+      const urlRecebida = dados.urlAutorizacao || dados.url;
 
-      if (!url) {
-        throw new Error(
-          "O backend não retornou a URL de autorização da Meta."
-        );
+      if (typeof urlRecebida !== "string" || !urlRecebida.trim()) {
+        throw new Error("O backend não retornou a URL de autorização da Meta.");
       }
 
-      window.location.href = url;
+      let urlAutorizacao;
+
+      try {
+        urlAutorizacao = new URL(urlRecebida);
+      } catch {
+        throw new Error("O backend retornou uma URL de autorização inválida.");
+      }
+
+      const hostsPermitidos = [
+        "facebook.com",
+        "www.facebook.com",
+        "instagram.com",
+        "www.instagram.com",
+      ];
+
+      if (
+        urlAutorizacao.protocol !== "https:" ||
+        !hostsPermitidos.includes(urlAutorizacao.hostname)
+      ) {
+        console.error("[META] Host de autorização não permitido:", urlAutorizacao.hostname);
+        throw new Error("A URL retornada não pertence ao serviço oficial da Meta.");
+      }
+
+      console.info("[META] Redirecionando para a autorização oficial:", {
+        tipo,
+        host: urlAutorizacao.hostname,
+      });
+
+      // A navegação só acontece depois de receber e validar a URL do backend.
+      window.location.assign(urlAutorizacao.toString());
     } catch (error) {
-      console.error("Erro na autorização da Meta:", error);
-      setErro(error.message || "Falha ao conectar a conta.");
+      console.error(`[META] Erro ao iniciar autorização (${tipo}):`, error);
+      setErro(error.message || "Não foi possível iniciar a conexão com a Meta.");
       setConectando(false);
     }
   }
